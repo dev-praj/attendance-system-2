@@ -1,0 +1,218 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Electric Ultraviolet — Light Theme */
+:root {
+  --bg-rgb: 246 242 255;          /* #F6F2FF */
+  --surface-rgb: 255 255 255;     /* #FFFFFF */
+  --surface-2-rgb: 237 230 255;   /* soft violet tint */
+  --border-rgb: 221 208 250;      /* #DDD0FA */
+  --border-strong-rgb: 196 177 240;
+  --ink-rgb: 26 11 54;            /* #1A0B36 */
+  --ink-muted-rgb: 92 77 128;     /* #5C4D80 */
+
+  --primary-rgb: 123 47 255;      /* #7B2FFF */
+  --primary-hover-rgb: 106 31 240;/* #6A1FF0 */
+  --primary-ink-rgb: 94 28 214;
+  --pink-rgb: 224 24 122;         /* #E0187A */
+
+  --present-sq-rgb: 78 148 0;     /* #4E9400 */
+  --present-rgb: 78 148 0;
+  --present-ink-rgb: 63 122 0;    /* #3F7A00 */
+
+  --warning-sq-rgb: 184 119 0;    /* #B87700 */
+  --warning-rgb: 184 119 0;
+  --warning-ink-rgb: 143 91 0;    /* #8F5B00 */
+
+  --absent-sq-rgb: 196 18 58;     /* #C4123A */
+  --absent-rgb: 196 18 58;
+  --absent-ink-rgb: 196 18 58;    /* #C4123A */
+
+  --bg: #F6F2FF;
+  --surface: #FFFFFF;
+  --surface-2: #EDE6FF;
+  --border: #DDD0FA;
+  --border-strong: #C4B1F0;
+  --ink: #1A0B36;
+  --ink-muted: #5C4D80;
+
+  --primary: #7B2FFF;
+  --primary-soft: rgba(123, 47, 255, 0.11);
+  --primary-ink: #5E1CD6;
+  --pink: #E0187A;
+  --pink-soft: rgba(224, 24, 122, 0.11);
+
+  --present-text: #3F7A00;
+  --present-sq: #4E9400;
+  --present-soft: rgba(78, 148, 0, 0.12);
+
+  --warning-text: #8F5B00;
+  --warning-sq: #B87700;
+  --warning-soft: rgba(184, 119, 0, 0.13);
+
+  --absent-text: #C4123A;
+  --absent-sq: #C4123A;
+  --absent-soft: rgba(196, 18, 58, 0.11);
+
+  --btn-gradient: linear-gradient(135deg, #7B2FFF 0%, #E0187A 100%);
+  --hero-gradient: linear-gradient(135deg, #6A1FF0 0%, #D4147A 100%);
+
+  --scrollbar-thumb: rgba(92, 77, 128, 0.30);
+  --scrollbar-thumb-hover: rgba(92, 77, 128, 0.50);
+}
+
+/* Electric Ultraviolet — Dark Theme (Matte Black) */
+.dark {
+  --bg-rgb: 11 11 13;             /* #0B0B0D matte black */
+  --surface-rgb: 20 20 23;        /* #141417 matte surface */
+  --surface-2-rgb: 29 29 34;      /* #1D1D22 elevated surface */
+  --border-rgb: 43 43 51;         /* #2B2B33 hairline border */
+  --border-strong-rgb: 60 60 71;  /* #3C3C47 */
+  --ink-rgb: 251 247 255;         /* #FBF7FF */
+  --ink-muted-rgb: 182 166 218;   /* #B6A6DA */
+
+  --primary-rgb: 123 47 255;      /* #7B2FFF */
+  --primary-hover-rgb: 144 82 255;
+  --primary-ink-rgb: 211 188 255;
+  --pink-rgb: 224 24 122;         /* #E0187A */
+
+  --present-sq-rgb: 184 255 60;   /* #B8FF3C */
+  --present-rgb: 184 255 60;
+  --present-ink-rgb: 184 255 60;  /* #B8FF3C */
+
+  --warning-sq-rgb: 255 197 61;   /* #FFC53D */
+  --warning-rgb: 255 197 61;
+  --warning-ink-rgb: 255 197 61;  /* #FFC53D */
+
+  --absent-sq-rgb: 255 77 109;    /* #FF4D6D */
+  --absent-rgb: 255 77 109;
+  --absent-ink-rgb: 255 77 109;   /* #FF4D6D */
+
+  --bg: #0B0B0D;
+  --surface: #141417;
+  --surface-2: #1D1D22;
+  --border: #2B2B33;
+  --border-strong: #3C3C47;
+  --ink: #FBF7FF;
+  --ink-muted: #B6A6DA;
+
+  --primary: #7B2FFF;
+  --primary-soft: rgba(123, 47, 255, 0.24);
+  --primary-ink: #D3BCFF;
+  --pink: #E0187A;
+  --pink-soft: rgba(224, 24, 122, 0.22);
+
+  --present-text: #B8FF3C;
+  --present-sq: #B8FF3C;
+  --present-soft: rgba(184, 255, 60, 0.14);
+
+  --warning-text: #FFC53D;
+  --warning-sq: #FFC53D;
+  --warning-soft: rgba(255, 197, 61, 0.16);
+
+  --absent-text: #FF4D6D;
+  --absent-sq: #FF4D6D;
+  --absent-soft: rgba(255, 77, 109, 0.16);
+
+  --btn-gradient: linear-gradient(135deg, #7B2FFF 0%, #E0187A 100%);
+  --hero-gradient: linear-gradient(135deg, #6A1FF0 0%, #D4147A 100%);
+
+  --scrollbar-thumb: rgba(182, 166, 218, 0.24);
+  --scrollbar-thumb-hover: rgba(182, 166, 218, 0.44);
+}
+
+@layer base {
+  html {
+    font-family: Figtree, system-ui, sans-serif;
+    background-color: var(--bg);
+    color: var(--ink);
+  }
+
+  body {
+    background-color: var(--bg);
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: "Bricolage Grotesque", Figtree, system-ui, sans-serif;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  input, select, textarea {
+    color: var(--ink);
+  }
+
+  /* Slim, theme-aware scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--scrollbar-thumb-hover);
+  }
+}
+
+@layer components {
+  .ui-panel {
+    @apply rounded-panel border border-border bg-surface;
+  }
+
+  .ui-input {
+    @apply w-full rounded-control border border-border-strong bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted/70 transition-colors focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/25 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .ui-select {
+    @apply rounded-control border border-border-strong bg-surface px-3 py-2 text-sm text-ink transition-colors focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/25 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .ui-label {
+    @apply mb-1.5 block text-xs font-medium text-ink-muted;
+  }
+
+  .uv-btn-primary {
+    background: var(--btn-gradient);
+    color: #FFFFFF;
+    border: 1px solid transparent;
+  }
+
+  .uv-hero-card {
+    background: var(--hero-gradient);
+    color: #FFFFFF;
+  }
+
+  .uv-below-card {
+    background-color: #FF4D6D;
+    color: #2A0410;
+  }
+
+  .uv-faces-card {
+    background-color: #B8FF3C;
+    color: #152600;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
