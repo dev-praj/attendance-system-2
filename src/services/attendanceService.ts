@@ -484,6 +484,71 @@ export async function submitAttendanceSession(actor: User, sessionId: string): P
   assertNoError(error, 'Failed to submit attendance session.');
 }
 
+export async function submitAttendanceWithRecords(
+  actor: User,
+  sessionId: string,
+  entries: Array<{
+    id: string;
+    studentId: string;
+    status: AttendanceStatus;
+    minutesInClass: number;
+    source: 'auto' | 'manual';
+  }>,
+): Promise<void> {
+  requireCapability(actor, 'mark_attendance');
+  const client = requireSupabase();
+
+  const detail = await getSessionDetail(actor, sessionId);
+  if (detail.session.status === 'submitted') return;
+  if (!canEditSessionRecord(actor, 'open', detail.session.departmentId, detail.assignment)) {
+    throw new PermissionError();
+  }
+
+  const existingById = new Map(detail.records.map((r) => [r.record.id, r.record]));
+  const nowIso = new Date().toISOString();
+
+  const payload = entries.map((entry) => {
+    const existing = existingById.get(entry.id);
+    // Never overwrite a manual mark with an auto face-recognition result
+    if (existing?.source === 'manual' && entry.source === 'auto') {
+      return {
+        id: existing.id,
+        session_id: sessionId,
+        student_id: existing.studentId,
+        status: existing.status,
+        minutes_in_class: Math.max(0, Math.min(180, Math.round(existing.minutesInClass))),
+        source: 'manual' as const,
+        last_edited_by: existing.lastEditedBy ?? actor.name,
+        last_edited_at: existing.lastEditedAt ?? nowIso,
+      };
+    }
+
+    return {
+      id: entry.id,
+      session_id: sessionId,
+      student_id: entry.studentId,
+      status: entry.status,
+      minutes_in_class: Math.max(0, Math.min(180, Math.round(entry.minutesInClass))),
+      source: entry.source,
+      last_edited_by: entry.source === 'manual' ? actor.name : existing?.lastEditedBy ?? null,
+      last_edited_at: entry.source === 'manual' ? nowIso : existing?.lastEditedAt ?? null,
+    };
+  });
+
+  if (payload.length > 0) {
+    const { error: recErr } = await client
+      .from('attendance_records')
+      .upsert(payload, { onConflict: 'id' });
+    assertNoError(recErr, 'Failed to save attendance records.');
+  }
+
+  const { error: sessionErr } = await client
+    .from('sessions')
+    .update({ status: 'submitted', submitted_at: nowIso })
+    .eq('id', sessionId);
+  assertNoError(sessionErr, 'Failed to submit attendance session.');
+}
+
 export async function editSubmittedAttendanceRecord(
   actor: User,
   sessionId: string,

@@ -1,5 +1,11 @@
 {
-  "rewrites": [
-    { "source": "/(.*)", "destination": "/index.html" }
-  ]
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build",
+  "functions": {
+    "app.py": {
+      "maxDuration": 60,
+      "includeFiles": "{brain/models/**,brain/pose_config.json,dist/**}",
+      "excludeFiles": "{brain/.venv/**,brain/tests/**,node_modules/**,node_modules_locked/**,src/**,public/**}"
+    }
+  }
 }

@@ -1,0 +1,13 @@
+{
+  "min_face_width": 100,
+  "min_sharpness": 50.0,
+  "min_brightness": 55.0,
+  "max_brightness": 215.0,
+  "yaw_threshold": 0.12,
+  "pitch_up_max": 0.43,
+  "pitch_down_min": 0.59,
+  "steady_iou": 0.82,
+  "stable_frames": 3,
+  "samples_per_pose": 3,
+  "pose_timeout_seconds": 20
+}
