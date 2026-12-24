@@ -1,4 +1,4 @@
-import { Plus, Trash2 } from 'lucide-react';
+import { KeyRound, Plus, Trash2 } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '../../auth/AuthContext';
 import { Badge } from '../../components/common/Badge';
@@ -10,7 +10,12 @@ import { PageHeader } from '../../components/common/PageHeader';
 import { ErrorState, LoadingState } from '../../components/common/StatusStates';
 import { useToast } from '../../components/common/Toast';
 import { listDepartments } from '../../services/departmentService';
-import { createTeacher, deleteTeacher, listTeachers } from '../../services/userService';
+import {
+  createTeacher,
+  createTeacherLogin,
+  deleteTeacher,
+  listTeachers,
+} from '../../services/userService';
 import type { Department, Teacher } from '../../types/models';
 
 export function TeachersPage({ scopedDepartmentId }: { scopedDepartmentId?: string }) {
@@ -25,11 +30,15 @@ export function TeachersPage({ scopedDepartmentId }: { scopedDepartmentId?: stri
   const [employeeId, setEmployeeId] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [designation, setDesignation] = useState('Assistant Professor');
   const [departmentId, setDepartmentId] = useState(scopedDepartmentId ?? '');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<Teacher | null>(null);
+  const [loginTarget, setLoginTarget] = useState<Teacher | null>(null);
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!user) return;
@@ -65,12 +74,14 @@ export function TeachersPage({ scopedDepartmentId }: { scopedDepartmentId?: stri
         email,
         designation,
         departmentId: scopedDepartmentId ?? departmentId,
+        password: password || undefined,
       });
       setFormOpen(false);
       setEmployeeId('');
       setName('');
       setEmail('');
-      pushToast('Teacher added.');
+      setPassword('');
+      pushToast(password ? 'Teacher and login account created.' : 'Teacher added.');
       await load();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to add teacher.');
@@ -135,15 +146,29 @@ export function TeachersPage({ scopedDepartmentId }: { scopedDepartmentId?: stri
       header: 'Actions',
       className: 'text-right',
       render: (r) => (
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => setDeleting(r)}
-          className="text-absent-ink hover:bg-absent-soft hover:text-absent-ink"
-        >
-          <Trash2 className="h-3 w-3" aria-hidden="true" />
-          Remove
-        </Button>
+        <div className="inline-flex items-center gap-1.5">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              setLoginTarget(r);
+              setLoginPassword('');
+              setLoginError(null);
+            }}
+          >
+            <KeyRound className="h-3 w-3" aria-hidden="true" />
+            Enable login
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setDeleting(r)}
+            className="text-absent-ink hover:bg-absent-soft hover:text-absent-ink"
+          >
+            <Trash2 className="h-3 w-3" aria-hidden="true" />
+            Remove
+          </Button>
+        </div>
       ),
     },
   ];
@@ -262,6 +287,17 @@ export function TeachersPage({ scopedDepartmentId }: { scopedDepartmentId?: stri
               className="ui-input"
             />
           </div>
+          <div>
+            <label className="ui-label">Temporary login password (optional)</label>
+            <input
+              type="password"
+              minLength={6}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Min 6 characters to enable sign-in"
+              className="ui-input"
+            />
+          </div>
           {formError ? <p className="text-xs font-medium text-absent-ink">{formError}</p> : null}
           <div className="flex justify-end gap-2">
             <Button variant="secondary" onClick={() => setFormOpen(false)}>
@@ -269,6 +305,56 @@ export function TeachersPage({ scopedDepartmentId }: { scopedDepartmentId?: stri
             </Button>
             <Button type="submit" variant="primary" loading={saving}>
               Add teacher
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(loginTarget)}
+        onClose={() => setLoginTarget(null)}
+        title="Enable teacher login"
+        subtitle={loginTarget ? `${loginTarget.name} (${loginTarget.email})` : undefined}
+        maxWidthClass="max-w-md"
+      >
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!user || !loginTarget) return;
+            setSaving(true);
+            setLoginError(null);
+            try {
+              await createTeacherLogin(user, loginTarget, loginPassword);
+              pushToast(`Login enabled for ${loginTarget.email}.`);
+              setLoginTarget(null);
+              setLoginPassword('');
+            } catch (err) {
+              setLoginError(err instanceof Error ? err.message : 'Failed to enable login.');
+            } finally {
+              setSaving(false);
+            }
+          }}
+          className="space-y-4"
+        >
+          <div>
+            <label className="ui-label">Temporary password</label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={loginPassword}
+              onChange={(e) => setLoginPassword(e.target.value)}
+              placeholder="Minimum 6 characters"
+              className="ui-input"
+            />
+          </div>
+          {loginError ? <p className="text-xs font-medium text-absent-ink">{loginError}</p> : null}
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setLoginTarget(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" loading={saving}>
+              Create login
             </Button>
           </div>
         </form>

@@ -59,12 +59,12 @@ Deno.serve(async (req) => {
 
     const { data: callerProfile, error: callerProfileErr } = await adminClient
       .from('users')
-      .select('role')
+      .select('role, department_id')
       .eq('id', callerAuth.user.id)
       .single();
 
-    if (callerProfileErr || callerProfile?.role !== 'super_admin') {
-      return json({ error: 'Only super_admin can create login accounts.' }, 403);
+    if (callerProfileErr || !callerProfile) {
+      return json({ error: 'Caller profile not found.' }, 403);
     }
 
     // 2. Validate payload
@@ -84,14 +84,31 @@ Deno.serve(async (req) => {
     const role = body.role ?? 'admin';
     const validRoles = ['super_admin', 'admin', 'teacher', 'student'];
 
+    if (!validRoles.includes(role)) {
+      return json({ error: 'Invalid role specified.' }, 400);
+    }
+
+    // Authorization matrix:
+    // - super_admin: can create any role in any department
+    // - admin: can create teacher or student ONLY inside their own department
+    if (callerProfile.role === 'super_admin') {
+      // allowed
+    } else if (
+      callerProfile.role === 'admin' &&
+      (role === 'teacher' || role === 'student') &&
+      body.departmentId &&
+      body.departmentId === callerProfile.department_id
+    ) {
+      // allowed
+    } else {
+      return json({ error: 'You do not have permission to create this login account.' }, 403);
+    }
+
     if (!name || !email || !email.includes('@')) {
       return json({ error: 'Valid name and email are required.' }, 400);
     }
     if (password.length < 6) {
       return json({ error: 'Password must be at least 6 characters.' }, 400);
-    }
-    if (!validRoles.includes(role)) {
-      return json({ error: 'Invalid role specified.' }, 400);
     }
     if (role === 'admin' && !body.departmentId) {
       return json({ error: 'Department is required for a department admin.' }, 400);

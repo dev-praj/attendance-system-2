@@ -175,6 +175,7 @@ export async function createTeacher(
     email: string;
     departmentId: string;
     designation: string;
+    password?: string;
   },
 ): Promise<Teacher> {
   requireCapability(actor, 'manage_teachers');
@@ -206,7 +207,49 @@ export async function createTeacher(
   }
   assertNoError(error, 'Failed to add teacher.');
   if (!data) throw new Error('Teacher was not returned by the database.');
-  return mapTeacher(data);
+
+  const teacher = mapTeacher(data);
+  if (input.password) {
+    await createTeacherLogin(actor, teacher, input.password);
+  }
+  return teacher;
+}
+
+export async function createTeacherLogin(
+  actor: User,
+  teacher: Pick<Teacher, 'id' | 'name' | 'email' | 'departmentId'>,
+  password: string,
+): Promise<User> {
+  requireCapability(actor, 'manage_teachers');
+  assertDepartmentScope(actor, teacher.departmentId);
+  if (!password || password.length < 6) {
+    throw new Error('Temporary password must be at least 6 characters.');
+  }
+
+  const client = requireSupabase();
+  const { data, error } = await client.functions.invoke('create-user', {
+    body: {
+      name: teacher.name,
+      email: teacher.email,
+      password,
+      role: 'teacher',
+      departmentId: teacher.departmentId,
+      teacherId: teacher.id,
+    },
+  });
+
+  if (error) {
+    const msg = error.message || 'Failed to create teacher login account.';
+    if (msg.includes('Failed to send a request to the Edge Function') || msg.includes('404')) {
+      throw new Error(
+        'Edge Function "create-user" is not deployed yet. Run: npx supabase functions deploy create-user',
+      );
+    }
+    throw new Error(msg);
+  }
+  if (data?.error) throw new Error(String(data.error));
+  if (!data?.user) throw new Error('Teacher login was not returned by the server function.');
+  return mapUser(data.user);
 }
 
 export async function deleteTeacher(actor: User, teacherId: string): Promise<void> {
