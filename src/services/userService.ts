@@ -86,20 +86,50 @@ export async function listAdmins(actor: User): Promise<User[]> {
 
 export async function createAdmin(
   actor: User,
-  input: { name: string; email: string; departmentId: string },
+  input: { name: string; email: string; departmentId: string; password: string },
 ): Promise<User> {
   requireCapability(actor, 'manage_admins');
   const name = input.name.trim();
   const email = input.email.trim().toLowerCase();
+  const password = input.password;
   if (!name || !email || !input.departmentId) {
     throw new Error('Name, email, and department are required.');
   }
+  if (!password || password.length < 6) {
+    throw new Error('Temporary password must be at least 6 characters.');
+  }
 
-  // Creating a Supabase Auth login for another user requires the service_role key
-  // inside a server-side Edge Function. Never embed service_role in the browser.
-  throw new Error(
-    `Creating login accounts for other users ("${email}") requires a server-side Supabase Edge Function or adding the user in Supabase Dashboard → Authentication → Users first.`,
-  );
+  const client = requireSupabase();
+  const { data, error } = await client.functions.invoke('create-user', {
+    body: {
+      name,
+      email,
+      password,
+      role: 'admin',
+      departmentId: input.departmentId,
+    },
+  });
+
+  if (error) {
+    const msg = error.message || 'Failed to create admin account.';
+    if (msg.includes('Failed to send a request to the Edge Function') || msg.includes('404')) {
+      throw new Error(
+        'Edge Function "create-user" is not deployed yet. Run: supabase functions deploy create-user',
+      );
+    }
+    throw new Error(msg);
+  }
+
+  if (data?.error) {
+    throw new Error(String(data.error));
+  }
+
+  const row = data?.user;
+  if (!row) {
+    throw new Error('Admin account was not returned by the server function.');
+  }
+
+  return mapUser(row);
 }
 
 export async function deleteAdmin(actor: User, userId: string): Promise<void> {

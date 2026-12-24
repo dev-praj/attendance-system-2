@@ -24,6 +24,7 @@ export function AdminsPage() {
   const [formOpen, setFormOpen] = useState(false);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [departmentId, setDepartmentId] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -57,10 +58,11 @@ export function AdminsPage() {
     setSaving(true);
     setFormError(null);
     try {
-      await createAdmin(user, { name, email, departmentId });
+      await createAdmin(user, { name, email, departmentId, password });
       setFormOpen(false);
       setName('');
       setEmail('');
+      setPassword('');
       pushToast('Department admin added.');
       await load();
     } catch (err) {
@@ -193,6 +195,18 @@ export function AdminsPage() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="hod.dept@college.edu"
+              className="ui-input"
+            />
+          </div>
+          <div>
+            <label className="ui-label">Temporary password</label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Minimum 6 characters"
               className="ui-input"
             />
           </div>
