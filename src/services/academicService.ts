@@ -192,12 +192,19 @@ export async function listSections(actor: User): Promise<Section[]> {
   const all = (data ?? []).map(mapSection);
 
   if (actor.role === 'teacher' && actor.teacherId) {
-    const { data: asgs, error: asgErr } = await client
-      .from('teaching_assignments')
-      .select('section_id')
-      .eq('teacher_id', actor.teacherId);
-    assertNoError(asgErr, 'Failed to load teacher sections.');
-    const secIds = new Set((asgs ?? []).map((a) => a.section_id));
+    const [asgsRes, allsRes] = await Promise.all([
+      client.from('teaching_assignments').select('section_id').eq('teacher_id', actor.teacherId),
+      client.from('subject_allotments').select('section_id').eq('teacher_id', actor.teacherId),
+    ]);
+    assertNoError(asgsRes.error, 'Failed to load teacher sections.');
+    assertNoError(allsRes.error, 'Failed to load teacher allotted sections.');
+    const secIds = new Set<string>();
+    for (const a of asgsRes.data ?? []) {
+      if (a.section_id) secIds.add(a.section_id);
+    }
+    for (const a of allsRes.data ?? []) {
+      if (a.section_id) secIds.add(a.section_id);
+    }
     return all.filter((s) => secIds.has(s.id));
   }
   if (actor.role === 'student' && actor.studentId) {
@@ -546,6 +553,21 @@ export async function upsertSubjectAllotment(
 
   assertNoError(error, 'Failed to save subject allotment.');
   if (!data) throw new Error('Subject allotment was not returned by the database.');
+
+  // Ensure the teacher also has a matching teaching assignment for this class/section
+  // so it appears in Today's classes, Take attendance, and My students.
+  if (stuRes.data.section_id) {
+    await client.from('teaching_assignments').upsert(
+      {
+        department_id: input.departmentId,
+        teacher_id: tchRes.data.id,
+        subject_id: subRes.data.id,
+        section_id: stuRes.data.section_id,
+      },
+      { onConflict: 'teacher_id,subject_id,section_id', ignoreDuplicates: true },
+    );
+  }
+
   return mapAllotment(data);
 }
 
@@ -599,6 +621,23 @@ export async function bulkAllotSubject(
     .upsert(payload, { onConflict: 'student_id,subject_id' })
     .select('id');
   assertNoError(error, 'Failed to bulk allot subject.');
+
+  // Ensure matching teaching_assignments rows exist for any allotted sections
+  const uniqueSections = Array.from(
+    new Set(payload.map((p) => p.section_id).filter((id): id is string => Boolean(id))),
+  );
+  if (uniqueSections.length > 0) {
+    await client.from('teaching_assignments').upsert(
+      uniqueSections.map((sectionId) => ({
+        department_id: input.departmentId,
+        teacher_id: tchRes.data.id,
+        subject_id: subRes.data.id,
+        section_id: sectionId,
+      })),
+      { onConflict: 'teacher_id,subject_id,section_id', ignoreDuplicates: true },
+    );
+  }
+
   return data?.length ?? 0;
 }
 
@@ -647,6 +686,19 @@ export async function updateSubjectAllotment(
   }
   assertNoError(error, 'Failed to update subject allotment.');
   if (!data) throw new Error('Subject allotment update was not saved.');
+
+  if (data.section_id) {
+    await client.from('teaching_assignments').upsert(
+      {
+        department_id: target.department_id,
+        teacher_id: tchRes.data.id,
+        subject_id: subRes.data.id,
+        section_id: data.section_id,
+      },
+      { onConflict: 'teacher_id,subject_id,section_id', ignoreDuplicates: true },
+    );
+  }
+
   return mapAllotment(data);
 }
 
