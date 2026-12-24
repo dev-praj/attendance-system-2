@@ -5,10 +5,12 @@ import {
   PermissionError,
   requireCapability,
 } from '../auth/permissions';
+import { assertNoError, requireSupabase } from '../lib/supabase';
 import type {
   AttendanceRecord,
   AttendanceStatus,
   AuditLog,
+  Role,
   Section,
   Session,
   Student,
@@ -17,7 +19,6 @@ import type {
   TeachingAssignment,
   User,
 } from '../types/models';
-import { nextId, readDb, writeDb } from './storage';
 
 export interface SessionSummary {
   session: Session;
@@ -41,92 +42,241 @@ export interface SessionDetail {
   records: Array<{ record: AttendanceRecord; student: Student }>;
 }
 
-export async function listSessions(actor: User): Promise<SessionSummary[]> {
-  const db = await readDb();
-  let scoped = db.sessions;
+function mapSession(row: {
+  id: string;
+  assignment_id: string;
+  department_id: string;
+  section_id: string;
+  subject_id: string;
+  teacher_id: string;
+  date: string;
+  start_time: string;
+  duration_minutes: number;
+  status: string;
+  created_by_user_id: string | null;
+  submitted_at: string | null;
+}): Session {
+  return {
+    id: row.id,
+    assignmentId: row.assignment_id,
+    departmentId: row.department_id,
+    sectionId: row.section_id,
+    subjectId: row.subject_id,
+    teacherId: row.teacher_id,
+    date: row.date,
+    startTime: row.start_time,
+    durationMinutes: row.duration_minutes,
+    status: row.status as 'open' | 'submitted',
+    createdByUserId: row.created_by_user_id ?? '',
+    submittedAt: row.submitted_at ?? undefined,
+  };
+}
 
-  if (actor.role === 'admin') {
-    scoped = scoped.filter((s) => s.departmentId === actor.departmentId);
-  } else if (actor.role === 'teacher') {
-    scoped = scoped.filter((s) => s.teacherId === actor.teacherId);
-  } else if (actor.role === 'student') {
-    const stu = db.students.find((s) => s.id === actor.studentId);
-    scoped = stu?.sectionId ? scoped.filter((s) => s.sectionId === stu.sectionId) : [];
-  } else if (actor.role !== 'super_admin') {
+function mapRecord(row: {
+  id: string;
+  session_id: string;
+  student_id: string;
+  status: string;
+  minutes_in_class: number;
+  source: string;
+  last_edited_by: string | null;
+  last_edited_at: string | null;
+}): AttendanceRecord {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    studentId: row.student_id,
+    status: row.status as AttendanceStatus,
+    minutesInClass: row.minutes_in_class,
+    source: row.source as 'auto' | 'manual',
+    lastEditedBy: row.last_edited_by ?? undefined,
+    lastEditedAt: row.last_edited_at ?? undefined,
+  };
+}
+
+export async function listSessions(actor: User): Promise<SessionSummary[]> {
+  const client = requireSupabase();
+  let sesQuery = client
+    .from('sessions')
+    .select(
+      'id, assignment_id, department_id, section_id, subject_id, teacher_id, date, start_time, duration_minutes, status, created_by_user_id, submitted_at',
+    )
+    .order('date', { ascending: false })
+    .order('start_time', { ascending: false });
+
+  if (actor.role === 'admin' && actor.departmentId) {
+    sesQuery = sesQuery.eq('department_id', actor.departmentId);
+  } else if (actor.role === 'teacher' && actor.teacherId) {
+    sesQuery = sesQuery.eq('teacher_id', actor.teacherId);
+  } else if (actor.role !== 'super_admin' && actor.role !== 'student') {
     throw new PermissionError();
   }
 
-  const subMap = new Map(db.subjects.map((s) => [s.id, s]));
-  const secMap = new Map(db.sections.map((s) => [s.id, s]));
-  const deptMap = new Map(db.departments.map((d) => [d.id, d]));
-  const tchMap = new Map(db.teachers.map((t) => [t.id, t]));
-  const recBySession = new Map<string, AttendanceRecord[]>();
+  const [sesRes, subsRes, secsRes, deptsRes, tchsRes, recsRes] = await Promise.all([
+    sesQuery,
+    client.from('subjects').select('id, code, name'),
+    client.from('sections').select('id, name'),
+    client.from('departments').select('id, code'),
+    client.from('teachers').select('id, name'),
+    client.from('attendance_records').select('session_id, status'),
+  ]);
+  assertNoError(sesRes.error, 'Failed to load sessions.');
+  assertNoError(subsRes.error, 'Failed to load subjects.');
+  assertNoError(secsRes.error, 'Failed to load sections.');
+  assertNoError(deptsRes.error, 'Failed to load departments.');
+  assertNoError(tchsRes.error, 'Failed to load teachers.');
+  assertNoError(recsRes.error, 'Failed to load attendance records.');
 
-  for (const r of db.records) {
-    const arr = recBySession.get(r.sessionId) ?? [];
-    arr.push(r);
-    recBySession.set(r.sessionId, arr);
+  const subMap = new Map((subsRes.data ?? []).map((s) => [s.id, s]));
+  const secMap = new Map((secsRes.data ?? []).map((s) => [s.id, s.name]));
+  const deptMap = new Map((deptsRes.data ?? []).map((d) => [d.id, d.code]));
+  const tchMap = new Map((tchsRes.data ?? []).map((t) => [t.id, t.name]));
+
+  const recBySession = new Map<string, string[]>();
+  for (const r of recsRes.data ?? []) {
+    const arr = recBySession.get(r.session_id) ?? [];
+    arr.push(r.status);
+    recBySession.set(r.session_id, arr);
   }
 
-  return [...scoped]
-    .sort((a, b) => `${b.date}T${b.startTime}`.localeCompare(`${a.date}T${a.startTime}`))
-    .map((session) => {
-      const recs = recBySession.get(session.id) ?? [];
-      const sub = subMap.get(session.subjectId);
-      const sec = secMap.get(session.sectionId);
-      const dept = deptMap.get(session.departmentId);
-      const tch = tchMap.get(session.teacherId);
-      return {
-        session,
-        subjectName: sub?.name ?? 'Unknown',
-        subjectCode: sub?.code ?? '-',
-        sectionName: sec?.name ?? '-',
-        departmentCode: dept?.code ?? '-',
-        teacherName: tch?.name ?? '-',
-        presentCount: recs.filter((r) => r.status === 'present').length,
-        absentCount: recs.filter((r) => r.status === 'absent').length,
-        unrecognisedCount: recs.filter((r) => r.status === 'unrecognised').length,
-        totalCount: recs.length,
-      };
-    });
+  return (sesRes.data ?? []).map((row) => {
+    const session = mapSession(row);
+    const statuses = recBySession.get(session.id) ?? [];
+    const sub = subMap.get(session.subjectId);
+    return {
+      session,
+      subjectName: sub?.name ?? 'Unknown',
+      subjectCode: sub?.code ?? '-',
+      sectionName: secMap.get(session.sectionId) ?? '-',
+      departmentCode: deptMap.get(session.departmentId) ?? '-',
+      teacherName: tchMap.get(session.teacherId) ?? '-',
+      presentCount: statuses.filter((s) => s === 'present').length,
+      absentCount: statuses.filter((s) => s === 'absent').length,
+      unrecognisedCount: statuses.filter((s) => s === 'unrecognised').length,
+      totalCount: statuses.length,
+    };
+  });
 }
 
 export async function getSessionDetail(actor: User, sessionId: string): Promise<SessionDetail> {
-  const db = await readDb();
-  const session = db.sessions.find((s) => s.id === sessionId);
-  if (!session) throw new Error('Session not found.');
+  const client = requireSupabase();
+  const { data: sesRow, error: sesErr } = await client
+    .from('sessions')
+    .select(
+      'id, assignment_id, department_id, section_id, subject_id, teacher_id, date, start_time, duration_minutes, status, created_by_user_id, submitted_at',
+    )
+    .eq('id', sessionId)
+    .single();
+  assertNoError(sesErr, 'Session not found.');
+  if (!sesRow) throw new Error('Session not found.');
 
+  const session = mapSession(sesRow);
   if (actor.role === 'admin') {
     assertDepartmentScope(actor, session.departmentId);
-  } else if (actor.role === 'teacher') {
-    if (session.teacherId !== actor.teacherId) {
-      throw new PermissionError('Access denied: this session belongs to another teacher.');
-    }
-  } else if (actor.role === 'student') {
-    const stu = db.students.find((s) => s.id === actor.studentId);
-    if (!stu || stu.sectionId !== session.sectionId) {
-      throw new PermissionError();
-    }
+  } else if (actor.role === 'teacher' && session.teacherId !== actor.teacherId) {
+    throw new PermissionError('Access denied: this session belongs to another teacher.');
   }
 
-  const stuMap = new Map(db.students.map((s) => [s.id, s]));
-  const rows = db.records
-    .filter((r) => r.sessionId === sessionId)
-    .filter((r) => (actor.role === 'student' ? r.studentId === actor.studentId : true))
-    .map((record) => ({
-      record,
-      student: stuMap.get(record.studentId)!,
-    }))
+  const [asgRes, subRes, secRes, tchRes, recsRes, stusRes] = await Promise.all([
+    client
+      .from('teaching_assignments')
+      .select('id, department_id, teacher_id, subject_id, section_id, schedule_days, schedule_time')
+      .eq('id', session.assignmentId)
+      .maybeSingle(),
+    client
+      .from('subjects')
+      .select('id, department_id, code, name, credits')
+      .eq('id', session.subjectId)
+      .maybeSingle(),
+    client
+      .from('sections')
+      .select('id, department_id, name, semester')
+      .eq('id', session.sectionId)
+      .maybeSingle(),
+    client
+      .from('teachers')
+      .select('id, employee_id, name, email, department_id, designation')
+      .eq('id', session.teacherId)
+      .maybeSingle(),
+    client
+      .from('attendance_records')
+      .select(
+        'id, session_id, student_id, status, minutes_in_class, source, last_edited_by, last_edited_at',
+      )
+      .eq('session_id', sessionId),
+    client
+      .from('students')
+      .select(
+        'id, usn, name, email, department_id, section_id, semester, face_registered, face_samples_count, face_registered_at',
+      )
+      .eq('section_id', session.sectionId),
+  ]);
+  assertNoError(recsRes.error, 'Failed to load session records.');
+  assertNoError(stusRes.error, 'Failed to load students.');
+
+  const stuMap = new Map<string, Student>();
+  for (const s of stusRes.data ?? []) {
+    stuMap.set(s.id, {
+      id: s.id,
+      usn: s.usn,
+      name: s.name,
+      email: s.email,
+      departmentId: s.department_id,
+      sectionId: s.section_id,
+      semester: s.semester,
+      faceRegistered: s.face_registered,
+      faceSamplesCount: s.face_samples_count,
+      faceRegisteredAt: s.face_registered_at ?? undefined,
+    });
+  }
+
+  const records = (recsRes.data ?? [])
+    .filter((r) => (actor.role === 'student' ? r.student_id === actor.studentId : true))
+    .map((r) => ({ record: mapRecord(r), student: stuMap.get(r.student_id)! }))
     .filter((item) => Boolean(item.student))
     .sort((a, b) => a.student.usn.localeCompare(b.student.usn));
 
   return {
     session,
-    assignment: db.assignments.find((a) => a.id === session.assignmentId),
-    subject: db.subjects.find((s) => s.id === session.subjectId),
-    section: db.sections.find((s) => s.id === session.sectionId),
-    teacher: db.teachers.find((t) => t.id === session.teacherId),
-    records: rows,
+    assignment: asgRes.data
+      ? {
+          id: asgRes.data.id,
+          departmentId: asgRes.data.department_id,
+          teacherId: asgRes.data.teacher_id,
+          subjectId: asgRes.data.subject_id,
+          sectionId: asgRes.data.section_id,
+          scheduleDays: asgRes.data.schedule_days ?? [],
+          scheduleTime: asgRes.data.schedule_time,
+        }
+      : undefined,
+    subject: subRes.data
+      ? {
+          id: subRes.data.id,
+          departmentId: subRes.data.department_id,
+          code: subRes.data.code,
+          name: subRes.data.name,
+          credits: subRes.data.credits,
+        }
+      : undefined,
+    section: secRes.data
+      ? {
+          id: secRes.data.id,
+          departmentId: secRes.data.department_id,
+          name: secRes.data.name,
+          semester: secRes.data.semester,
+        }
+      : undefined,
+    teacher: tchRes.data
+      ? {
+          id: tchRes.data.id,
+          employeeId: tchRes.data.employee_id,
+          name: tchRes.data.name,
+          email: tchRes.data.email,
+          departmentId: tchRes.data.department_id,
+          designation: tchRes.data.designation,
+        }
+      : undefined,
+    records,
   };
 }
 
@@ -135,48 +285,78 @@ export async function startAttendanceSession(
   assignmentId: string,
 ): Promise<SessionDetail> {
   requireCapability(actor, 'mark_attendance');
+  const client = requireSupabase();
 
-  const sessionId = await writeDb((db) => {
-    const asg = db.assignments.find((a) => a.id === assignmentId);
-    if (!asg) throw new Error('Teaching assignment not found.');
-    assertAssignmentScope(actor, asg);
+  const { data: asgRow, error: asgErr } = await client
+    .from('teaching_assignments')
+    .select('id, department_id, teacher_id, subject_id, section_id, schedule_days, schedule_time')
+    .eq('id', assignmentId)
+    .single();
+  assertNoError(asgErr, 'Teaching assignment not found.');
+  if (!asgRow) throw new Error('Teaching assignment not found.');
 
-    const today = new Date().toISOString().slice(0, 10);
-    const existingOpen = db.sessions.find(
-      (s) => s.assignmentId === asg.id && s.date === today && s.status === 'open',
-    );
-    if (existingOpen) return existingOpen.id;
+  const asg: TeachingAssignment = {
+    id: asgRow.id,
+    departmentId: asgRow.department_id,
+    teacherId: asgRow.teacher_id,
+    subjectId: asgRow.subject_id,
+    sectionId: asgRow.section_id,
+    scheduleDays: asgRow.schedule_days ?? [],
+    scheduleTime: asgRow.schedule_time,
+  };
+  assertAssignmentScope(actor, asg);
 
-    const session: Session = {
-      id: nextId('ses'),
-      assignmentId: asg.id,
-      departmentId: asg.departmentId,
-      sectionId: asg.sectionId,
-      subjectId: asg.subjectId,
-      teacherId: asg.teacherId,
+  const today = new Date().toISOString().slice(0, 10);
+  const { data: existingOpen, error: openErr } = await client
+    .from('sessions')
+    .select('id')
+    .eq('assignment_id', asg.id)
+    .eq('date', today)
+    .eq('status', 'open')
+    .maybeSingle();
+  assertNoError(openErr, 'Failed to check open sessions.');
+  if (existingOpen?.id) {
+    return getSessionDetail(actor, existingOpen.id);
+  }
+
+  const { data: createdSession, error: createErr } = await client
+    .from('sessions')
+    .insert({
+      assignment_id: asg.id,
+      department_id: asg.departmentId,
+      section_id: asg.sectionId,
+      subject_id: asg.subjectId,
+      teacher_id: asg.teacherId,
       date: today,
-      startTime: new Date().toTimeString().slice(0, 5),
-      durationMinutes: 50,
+      start_time: new Date().toTimeString().slice(0, 5),
+      duration_minutes: 50,
       status: 'open',
-      createdByUserId: actor.id,
-    };
-    db.sessions.push(session);
+      created_by_user_id: actor.id,
+    })
+    .select('id')
+    .single();
+  assertNoError(createErr, 'Failed to create attendance session.');
+  if (!createdSession) throw new Error('Session was not returned by the database.');
 
-    const sectionStudents = db.students.filter((s) => s.sectionId === asg.sectionId);
-    for (const stu of sectionStudents) {
-      db.records.push({
-        id: nextId('rec'),
-        sessionId: session.id,
-        studentId: stu.id,
-        status: 'absent',
-        minutesInClass: 0,
-        source: 'auto',
-      });
-    }
-    return session.id;
-  });
+  const { data: sectionStudents, error: stuErr } = await client
+    .from('students')
+    .select('id')
+    .eq('section_id', asg.sectionId);
+  assertNoError(stuErr, 'Failed to load section students.');
 
-  return getSessionDetail(actor, sessionId);
+  if (sectionStudents && sectionStudents.length > 0) {
+    const initialRecords = sectionStudents.map((stu) => ({
+      session_id: createdSession.id,
+      student_id: stu.id,
+      status: 'absent',
+      minutes_in_class: 0,
+      source: 'auto',
+    }));
+    const { error: recErr } = await client.from('attendance_records').insert(initialRecords);
+    assertNoError(recErr, 'Failed to initialize attendance records.');
+  }
+
+  return getSessionDetail(actor, createdSession.id);
 }
 
 export async function simulateLiveRecognitionTick(
@@ -185,51 +365,72 @@ export async function simulateLiveRecognitionTick(
   elapsedSimulatedMinutes: number,
 ): Promise<SessionDetail> {
   requireCapability(actor, 'mark_attendance');
+  const client = requireSupabase();
+  const detail = await getSessionDetail(actor, sessionId);
+  if (detail.session.status !== 'open') {
+    throw new Error('Session is already submitted and locked.');
+  }
+  if (!canEditSessionRecord(actor, detail.session.status, detail.session.departmentId, detail.assignment)) {
+    throw new PermissionError();
+  }
 
-  await writeDb((db) => {
-    const session = db.sessions.find((s) => s.id === sessionId);
-    if (!session) throw new Error('Session not found.');
-    if (session.status !== 'open') throw new Error('Session is already submitted and locked.');
+  const { data: settingsRow, error: setErr } = await client
+    .from('system_settings')
+    .select('min_present_minutes')
+    .eq('id', 1)
+    .single();
+  assertNoError(setErr, 'Failed to load settings.');
+  const minPresent = settingsRow?.min_present_minutes ?? 40;
 
-    const asg = db.assignments.find((a) => a.id === session.assignmentId);
-    if (!canEditSessionRecord(actor, session.status, session.departmentId, asg)) {
-      throw new PermissionError();
+  const updates: Array<{
+    id: string;
+    session_id: string;
+    student_id: string;
+    status: AttendanceStatus;
+    minutes_in_class: number;
+    source: 'auto' | 'manual';
+  }> = [];
+
+  detail.records.forEach(({ record, student }, idx) => {
+    if (record.source === 'manual') return;
+    let status = record.status;
+    let minutes = record.minutesInClass;
+
+    if (!student.faceRegistered) {
+      if (idx % 3 === 0) {
+        status = 'unrecognised';
+        minutes = Math.min(elapsedSimulatedMinutes, Math.max(minutes, 12));
+      }
+    } else {
+      const bucket = (idx + student.usn.charCodeAt(student.usn.length - 1)) % 10;
+      if (bucket <= 7) {
+        minutes = Math.min(50, elapsedSimulatedMinutes);
+        status = minutes >= minPresent || elapsedSimulatedMinutes < minPresent ? 'present' : 'absent';
+      } else if (bucket === 8) {
+        minutes = Math.min(24, elapsedSimulatedMinutes);
+        status = minutes >= minPresent ? 'present' : 'absent';
+      } else {
+        minutes = 0;
+        status = 'absent';
+      }
     }
 
-    const stuMap = new Map(db.students.map((s) => [s.id, s]));
-    const minPresent = db.settings.minPresentMinutes;
-    const sessionRecords = db.records.filter((r) => r.sessionId === sessionId);
-
-    sessionRecords.forEach((rec, idx) => {
-      if (rec.source === 'manual') return; // preserve manual overrides
-      const stu = stuMap.get(rec.studentId);
-      if (!stu) return;
-
-      if (!stu.faceRegistered) {
-        // Unregistered face sometimes shows up as unrecognised in camera stream
-        if (idx % 3 === 0) {
-          rec.status = 'unrecognised';
-          rec.minutesInClass = Math.min(elapsedSimulatedMinutes, Math.max(rec.minutesInClass, 12));
-        }
-        return;
-      }
-
-      // Deterministic realistic classroom presence simulation
-      const bucket = (idx + stu.usn.charCodeAt(stu.usn.length - 1)) % 10;
-      if (bucket <= 7) {
-        rec.minutesInClass = Math.min(50, elapsedSimulatedMinutes);
-        rec.status = rec.minutesInClass >= minPresent || elapsedSimulatedMinutes < minPresent
-          ? 'present'
-          : 'absent';
-      } else if (bucket === 8) {
-        rec.minutesInClass = Math.min(24, elapsedSimulatedMinutes);
-        rec.status = rec.minutesInClass >= minPresent ? 'present' : 'absent';
-      } else {
-        rec.minutesInClass = 0;
-        rec.status = 'absent';
-      }
+    updates.push({
+      id: record.id,
+      session_id: sessionId,
+      student_id: student.id,
+      status,
+      minutes_in_class: minutes,
+      source: 'auto',
     });
   });
+
+  if (updates.length > 0) {
+    const { error: upErr } = await client
+      .from('attendance_records')
+      .upsert(updates, { onConflict: 'id' });
+    assertNoError(upErr, 'Failed to update live attendance records.');
+  }
 
   return getSessionDetail(actor, sessionId);
 }
@@ -242,45 +443,45 @@ export async function updateOpenAttendanceRecord(
   minutesInClass: number,
 ): Promise<void> {
   requireCapability(actor, 'mark_attendance');
+  const client = requireSupabase();
 
-  return writeDb((db) => {
-    const session = db.sessions.find((s) => s.id === sessionId);
-    if (!session) throw new Error('Session not found.');
-    if (session.status !== 'open') {
-      throw new PermissionError('Session is submitted and locked. Only an Admin can edit it with a reason.');
-    }
-    const asg = db.assignments.find((a) => a.id === session.assignmentId);
-    if (!canEditSessionRecord(actor, session.status, session.departmentId, asg)) {
-      throw new PermissionError();
-    }
+  const detail = await getSessionDetail(actor, sessionId);
+  if (detail.session.status !== 'open') {
+    throw new PermissionError('Session is submitted and locked. Only an Admin can edit it with a reason.');
+  }
+  if (!canEditSessionRecord(actor, detail.session.status, detail.session.departmentId, detail.assignment)) {
+    throw new PermissionError();
+  }
 
-    const rec = db.records.find((r) => r.id === recordId && r.sessionId === sessionId);
-    if (!rec) throw new Error('Attendance record not found.');
-
-    rec.status = status;
-    rec.minutesInClass = Math.max(0, Math.min(180, Math.round(minutesInClass)));
-    rec.source = 'manual';
-    rec.lastEditedBy = actor.name;
-    rec.lastEditedAt = new Date().toISOString();
-  });
+  const { error } = await client
+    .from('attendance_records')
+    .update({
+      status,
+      minutes_in_class: Math.max(0, Math.min(180, Math.round(minutesInClass))),
+      source: 'manual',
+      last_edited_by: actor.name,
+      last_edited_at: new Date().toISOString(),
+    })
+    .eq('id', recordId)
+    .eq('session_id', sessionId);
+  assertNoError(error, 'Failed to update attendance entry.');
 }
 
 export async function submitAttendanceSession(actor: User, sessionId: string): Promise<void> {
   requireCapability(actor, 'mark_attendance');
+  const client = requireSupabase();
 
-  return writeDb((db) => {
-    const session = db.sessions.find((s) => s.id === sessionId);
-    if (!session) throw new Error('Session not found.');
-    if (session.status === 'submitted') return;
+  const detail = await getSessionDetail(actor, sessionId);
+  if (detail.session.status === 'submitted') return;
+  if (!canEditSessionRecord(actor, 'open', detail.session.departmentId, detail.assignment)) {
+    throw new PermissionError();
+  }
 
-    const asg = db.assignments.find((a) => a.id === session.assignmentId);
-    if (!canEditSessionRecord(actor, 'open', session.departmentId, asg)) {
-      throw new PermissionError();
-    }
-
-    session.status = 'submitted';
-    session.submittedAt = new Date().toISOString();
-  });
+  const { error } = await client
+    .from('sessions')
+    .update({ status: 'submitted', submitted_at: new Date().toISOString() })
+    .eq('id', sessionId);
+  assertNoError(error, 'Failed to submit attendance session.');
 }
 
 export async function editSubmittedAttendanceRecord(
@@ -297,41 +498,67 @@ export async function editSubmittedAttendanceRecord(
     throw new Error('A reason is required for editing submitted attendance.');
   }
 
-  return writeDb((db) => {
-    const session = db.sessions.find((s) => s.id === sessionId);
-    if (!session) throw new Error('Session not found.');
-    assertDepartmentScope(actor, session.departmentId);
+  const client = requireSupabase();
+  const detail = await getSessionDetail(actor, sessionId);
+  assertDepartmentScope(actor, detail.session.departmentId);
 
-    const rec = db.records.find((r) => r.id === recordId && r.sessionId === sessionId);
-    if (!rec) throw new Error('Attendance record not found.');
+  const match = detail.records.find((r) => r.record.id === recordId);
+  if (!match) throw new Error('Attendance record not found.');
 
-    const stu = db.students.find((s) => s.id === rec.studentId);
-    const oldValue = `${rec.status} (${rec.minutesInClass}m)`;
-    const cleanMinutes = Math.max(0, Math.min(180, Math.round(minutesInClass)));
-    const newValue = `${status} (${cleanMinutes}m)`;
+  const oldValue = `${match.record.status} (${match.record.minutesInClass}m)`;
+  const cleanMinutes = Math.max(0, Math.min(180, Math.round(minutesInClass)));
+  const newValue = `${status} (${cleanMinutes}m)`;
+  const nowIso = new Date().toISOString();
 
-    rec.status = status;
-    rec.minutesInClass = cleanMinutes;
-    rec.source = 'manual';
-    rec.lastEditedBy = actor.name;
-    rec.lastEditedAt = new Date().toISOString();
+  const { error: recErr } = await client
+    .from('attendance_records')
+    .update({
+      status,
+      minutes_in_class: cleanMinutes,
+      source: 'manual',
+      last_edited_by: actor.name,
+      last_edited_at: nowIso,
+    })
+    .eq('id', recordId)
+    .eq('session_id', sessionId);
+  assertNoError(recErr, 'Failed to update attendance record.');
 
-    const audit: AuditLog = {
-      id: nextId('aud'),
-      sessionId,
-      recordId,
-      studentUsn: stu?.usn ?? 'UNKNOWN',
-      studentName: stu?.name ?? 'Unknown Student',
-      departmentId: session.departmentId,
-      oldValue,
-      newValue,
+  const { data: auditRow, error: audErr } = await client
+    .from('audit_logs')
+    .insert({
+      session_id: sessionId,
+      record_id: recordId,
+      student_usn: match.student.usn,
+      student_name: match.student.name,
+      department_id: detail.session.departmentId,
+      old_value: oldValue,
+      new_value: newValue,
       reason: trimmedReason,
-      actorUserId: actor.id,
-      actorName: actor.name,
-      actorRole: actor.role,
-      timestamp: new Date().toISOString(),
-    };
-    db.auditLogs.push(audit);
-    return audit;
-  });
+      actor_user_id: actor.id,
+      actor_name: actor.name,
+      actor_role: actor.role,
+      timestamp: nowIso,
+    })
+    .select(
+      'id, session_id, record_id, student_usn, student_name, department_id, old_value, new_value, reason, actor_user_id, actor_name, actor_role, timestamp',
+    )
+    .single();
+  assertNoError(audErr, 'Attendance updated, but failed to write audit log.');
+  if (!auditRow) throw new Error('Audit log entry was not returned by the database.');
+
+  return {
+    id: auditRow.id,
+    sessionId: auditRow.session_id,
+    recordId: auditRow.record_id,
+    studentUsn: auditRow.student_usn,
+    studentName: auditRow.student_name,
+    departmentId: auditRow.department_id,
+    oldValue: auditRow.old_value,
+    newValue: auditRow.new_value,
+    reason: auditRow.reason,
+    actorUserId: auditRow.actor_user_id ?? '',
+    actorName: auditRow.actor_name,
+    actorRole: auditRow.actor_role as Role,
+    timestamp: auditRow.timestamp,
+  };
 }

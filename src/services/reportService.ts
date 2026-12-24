@@ -3,8 +3,8 @@ import {
   PermissionError,
   requireCapability,
 } from '../auth/permissions';
+import { assertNoError, requireSupabase } from '../lib/supabase';
 import type { User } from '../types/models';
-import { readDb } from './storage';
 
 export interface DepartmentStat {
   departmentId: string;
@@ -38,29 +38,49 @@ export interface SuperAdminOverview {
 
 export async function getSuperAdminOverview(actor: User): Promise<SuperAdminOverview> {
   if (actor.role !== 'super_admin') throw new PermissionError();
-  const db = await readDb();
+  const client = requireSupabase();
 
-  const sessionDeptMap = new Map(db.sessions.map((s) => [s.id, s.departmentId]));
-  const sessionDateMap = new Map(db.sessions.map((s) => [s.id, s.date]));
+  const [deptsRes, stusRes, tchsRes, sesRes, recsRes, setRes] = await Promise.all([
+    client.from('departments').select('id, code, name').order('code'),
+    client.from('students').select('id, department_id, face_registered'),
+    client.from('teachers').select('id, department_id'),
+    client.from('sessions').select('id, department_id, date'),
+    client.from('attendance_records').select('session_id, student_id, status'),
+    client.from('system_settings').select('min_attendance_pct').eq('id', 1).single(),
+  ]);
+  assertNoError(deptsRes.error, 'Failed to load departments.');
+  assertNoError(stusRes.error, 'Failed to load students.');
+  assertNoError(tchsRes.error, 'Failed to load teachers.');
+  assertNoError(sesRes.error, 'Failed to load sessions.');
+  assertNoError(recsRes.error, 'Failed to load attendance records.');
 
-  // Per-student attendance %
+  const departments = deptsRes.data ?? [];
+  const students = stusRes.data ?? [];
+  const teachers = tchsRes.data ?? [];
+  const sessions = sesRes.data ?? [];
+  const records = recsRes.data ?? [];
+  const minPct = setRes.data?.min_attendance_pct ?? 75;
+
+  const sessionDeptMap = new Map(sessions.map((s) => [s.id, s.department_id]));
+  const sessionDateMap = new Map(sessions.map((s) => [s.id, s.date]));
+
   const stuStats = new Map<string, { present: number; total: number }>();
-  for (const r of db.records) {
-    const cur = stuStats.get(r.studentId) ?? { present: 0, total: 0 };
+  for (const r of records) {
+    const cur = stuStats.get(r.student_id) ?? { present: 0, total: 0 };
     cur.total += 1;
     if (r.status === 'present') cur.present += 1;
-    stuStats.set(r.studentId, cur);
+    stuStats.set(r.student_id, cur);
   }
 
-  const departmentStats: DepartmentStat[] = db.departments.map((dept) => {
-    const deptStudents = db.students.filter((s) => s.departmentId === dept.id);
-    const deptTeachers = db.teachers.filter((t) => t.departmentId === dept.id);
-    const deptSessions = db.sessions.filter((s) => s.departmentId === dept.id);
+  const departmentStats: DepartmentStat[] = departments.map((dept) => {
+    const deptStudents = students.filter((s) => s.department_id === dept.id);
+    const deptTeachers = teachers.filter((t) => t.department_id === dept.id);
+    const deptSessions = sessions.filter((s) => s.department_id === dept.id);
 
     let present = 0;
     let total = 0;
-    for (const r of db.records) {
-      if (sessionDeptMap.get(r.sessionId) === dept.id) {
+    for (const r of records) {
+      if (sessionDeptMap.get(r.session_id) === dept.id) {
         total += 1;
         if (r.status === 'present') present += 1;
       }
@@ -69,7 +89,7 @@ export async function getSuperAdminOverview(actor: User): Promise<SuperAdminOver
     const belowThresholdCount = deptStudents.filter((s) => {
       const st = stuStats.get(s.id);
       if (!st || st.total === 0) return false;
-      return (st.present / st.total) * 100 < db.settings.minAttendancePct;
+      return (st.present / st.total) * 100 < minPct;
     }).length;
 
     return {
@@ -86,8 +106,8 @@ export async function getSuperAdminOverview(actor: User): Promise<SuperAdminOver
 
   const dateAgg = new Map<string, { present: number; total: number }>();
   let totalPresent = 0;
-  for (const r of db.records) {
-    const date = sessionDateMap.get(r.sessionId);
+  for (const r of records) {
+    const date = sessionDateMap.get(r.session_id);
     if (!date) continue;
     const agg = dateAgg.get(date) ?? { present: 0, total: 0 };
     agg.total += 1;
@@ -107,19 +127,17 @@ export async function getSuperAdminOverview(actor: User): Promise<SuperAdminOver
       total: agg.total,
     }));
 
-  const faceRegisteredCount = db.students.filter((s) => s.faceRegistered).length;
+  const faceRegisteredCount = students.filter((s) => s.face_registered).length;
   const belowThresholdStudents = departmentStats.reduce((sum, d) => sum + d.belowThresholdCount, 0);
 
   return {
-    totalStudents: db.students.length,
-    totalTeachers: db.teachers.length,
-    totalSessions: db.sessions.length,
-    overallAttendancePct:
-      db.records.length > 0 ? Math.round((totalPresent / db.records.length) * 1000) / 10 : 0,
-    faceRegisteredPct:
-      db.students.length > 0 ? Math.round((faceRegisteredCount / db.students.length) * 1000) / 10 : 0,
+    totalStudents: students.length,
+    totalTeachers: teachers.length,
+    totalSessions: sessions.length,
+    overallAttendancePct: records.length > 0 ? Math.round((totalPresent / records.length) * 1000) / 10 : 0,
+    faceRegisteredPct: students.length > 0 ? Math.round((faceRegisteredCount / students.length) * 1000) / 10 : 0,
     belowThresholdStudents,
-    minAttendancePct: db.settings.minAttendancePct,
+    minAttendancePct: minPct,
     departmentStats,
     dailyTrend,
   };
@@ -167,36 +185,62 @@ export async function getDepartmentReport(
   requestedDeptId?: string,
 ): Promise<DepartmentReportData> {
   requireCapability(actor, 'view_reports');
-  const db = await readDb();
+  const client = requireSupabase();
+
+  const { data: depts, error: dErr } = await client
+    .from('departments')
+    .select('id, code, name')
+    .order('code');
+  assertNoError(dErr, 'Failed to load departments.');
 
   const deptId =
-    actor.role === 'admin'
-      ? actor.departmentId!
-      : requestedDeptId || db.departments[0]?.id;
-  if (!deptId) throw new Error('No department available.');
+    actor.role === 'admin' ? actor.departmentId! : requestedDeptId || depts?.[0]?.id;
+  if (!deptId) {
+    throw new Error('No departments found yet. Add a department first.');
+  }
   assertDepartmentScope(actor, deptId);
 
-  const dept = db.departments.find((d) => d.id === deptId);
+  const dept = (depts ?? []).find((d) => d.id === deptId);
   if (!dept) throw new Error('Department not found.');
 
-  const deptStudents = db.students.filter((s) => s.departmentId === deptId);
-  const deptTeachers = db.teachers.filter((t) => t.departmentId === deptId);
-  const deptSessions = db.sessions.filter((s) => s.departmentId === deptId);
-  const deptAssignments = db.assignments.filter((a) => a.departmentId === deptId);
+  const [stusRes, tchsRes, secsRes, subsRes, asgsRes, sesRes, recsRes, setRes] =
+    await Promise.all([
+      client.from('students').select('id, usn, name, section_id').eq('department_id', deptId),
+      client.from('teachers').select('id, name').eq('department_id', deptId),
+      client.from('sections').select('id, name').eq('department_id', deptId),
+      client.from('subjects').select('id, code, name').eq('department_id', deptId),
+      client
+        .from('teaching_assignments')
+        .select('id, teacher_id, subject_id, section_id')
+        .eq('department_id', deptId),
+      client.from('sessions').select('id, assignment_id, date').eq('department_id', deptId),
+      client.from('attendance_records').select('session_id, student_id, status, minutes_in_class'),
+      client.from('system_settings').select('min_attendance_pct').eq('id', 1).single(),
+    ]);
+
+  assertNoError(stusRes.error, 'Failed to load students.');
+  assertNoError(sesRes.error, 'Failed to load sessions.');
+  assertNoError(recsRes.error, 'Failed to load attendance records.');
+
+  const deptStudents = stusRes.data ?? [];
+  const deptTeachers = tchsRes.data ?? [];
+  const deptSessions = sesRes.data ?? [];
+  const deptAssignments = asgsRes.data ?? [];
+  const minPct = setRes.data?.min_attendance_pct ?? 75;
 
   const sessionMap = new Map(deptSessions.map((s) => [s.id, s]));
-  const secMap = new Map(db.sections.map((s) => [s.id, s]));
-  const subMap = new Map(db.subjects.map((s) => [s.id, s]));
-  const tchMap = new Map(db.teachers.map((t) => [t.id, t]));
+  const secMap = new Map((secsRes.data ?? []).map((s) => [s.id, s.name]));
+  const subMap = new Map((subsRes.data ?? []).map((s) => [s.id, s]));
+  const tchMap = new Map(deptTeachers.map((t) => [t.id, t.name]));
 
-  const deptRecords = db.records.filter((r) => sessionMap.has(r.sessionId));
+  const deptRecords = (recsRes.data ?? []).filter((r) => sessionMap.has(r.session_id));
   let totalPresent = 0;
   const dateAgg = new Map<string, { present: number; total: number }>();
   const stuAgg = new Map<string, { present: number; total: number; minutes: number }>();
   const asgAgg = new Map<string, { present: number; total: number; sessions: Set<string> }>();
 
   for (const r of deptRecords) {
-    const ses = sessionMap.get(r.sessionId)!;
+    const ses = sessionMap.get(r.session_id)!;
     if (r.status === 'present') totalPresent += 1;
 
     const dAgg = dateAgg.get(ses.date) ?? { present: 0, total: 0 };
@@ -204,27 +248,28 @@ export async function getDepartmentReport(
     if (r.status === 'present') dAgg.present += 1;
     dateAgg.set(ses.date, dAgg);
 
-    const sAgg = stuAgg.get(r.studentId) ?? { present: 0, total: 0, minutes: 0 };
+    const sAgg = stuAgg.get(r.student_id) ?? { present: 0, total: 0, minutes: 0 };
     sAgg.total += 1;
-    sAgg.minutes += r.minutesInClass;
+    sAgg.minutes += r.minutes_in_class;
     if (r.status === 'present') sAgg.present += 1;
-    stuAgg.set(r.studentId, sAgg);
+    stuAgg.set(r.student_id, sAgg);
 
-    const aAgg = asgAgg.get(ses.assignmentId) ?? { present: 0, total: 0, sessions: new Set() };
+    const aAgg = asgAgg.get(ses.assignment_id) ?? { present: 0, total: 0, sessions: new Set() };
     aAgg.total += 1;
     aAgg.sessions.add(ses.id);
     if (r.status === 'present') aAgg.present += 1;
-    asgAgg.set(ses.assignmentId, aAgg);
+    asgAgg.set(ses.assignment_id, aAgg);
   }
 
   const subjectRows: SubjectReportRow[] = deptAssignments.map((asg) => {
     const agg = asgAgg.get(asg.id);
+    const sub = subMap.get(asg.subject_id);
     return {
-      subjectId: asg.subjectId,
-      subjectCode: subMap.get(asg.subjectId)?.code ?? '-',
-      subjectName: subMap.get(asg.subjectId)?.name ?? '-',
-      sectionName: secMap.get(asg.sectionId)?.name ?? '-',
-      teacherName: tchMap.get(asg.teacherId)?.name ?? '-',
+      subjectId: asg.subject_id,
+      subjectCode: sub?.code ?? '-',
+      subjectName: sub?.name ?? '-',
+      sectionName: secMap.get(asg.section_id) ?? '-',
+      teacherName: tchMap.get(asg.teacher_id) ?? '-',
       sessionCount: agg?.sessions.size ?? 0,
       attendancePct: agg && agg.total > 0 ? Math.round((agg.present / agg.total) * 1000) / 10 : 0,
     };
@@ -238,7 +283,7 @@ export async function getDepartmentReport(
         usn: stu.usn,
         name: stu.name,
         departmentCode: dept.code,
-        sectionName: stu.sectionId ? secMap.get(stu.sectionId)?.name ?? '-' : 'Unassigned',
+        sectionName: stu.section_id ? secMap.get(stu.section_id) ?? '-' : 'Unassigned',
         presentSessions: agg.present,
         totalSessions: agg.total,
         attendancePct: agg.total > 0 ? Math.round((agg.present / agg.total) * 1000) / 10 : 0,
@@ -264,7 +309,7 @@ export async function getDepartmentReport(
     sessionCount: deptSessions.length,
     overallAttendancePct:
       deptRecords.length > 0 ? Math.round((totalPresent / deptRecords.length) * 1000) / 10 : 0,
-    minAttendancePct: db.settings.minAttendancePct,
+    minAttendancePct: minPct,
     subjectRows,
     studentRows,
     dailyTrend,
@@ -276,42 +321,65 @@ export async function getTeacherLowAttendance(actor: User): Promise<{
   rows: StudentAttendanceRow[];
 }> {
   if (actor.role !== 'teacher') throw new PermissionError();
-  const db = await readDb();
+  const client = requireSupabase();
 
-  const myAssignments = db.assignments.filter((a) => a.teacherId === actor.teacherId);
-  const mySessionMap = new Map(
-    db.sessions.filter((s) => s.teacherId === actor.teacherId).map((s) => [s.id, s]),
-  );
-  const subMap = new Map(db.subjects.map((s) => [s.id, s]));
-  const secMap = new Map(db.sections.map((s) => [s.id, s]));
-  const deptMap = new Map(db.departments.map((d) => [d.id, d]));
+  const [asgsRes, sesRes, stusRes, recsRes, subsRes, secsRes, deptsRes, setRes] =
+    await Promise.all([
+      client
+        .from('teaching_assignments')
+        .select('id, subject_id, section_id')
+        .eq('teacher_id', actor.teacherId ?? ''),
+      client
+        .from('sessions')
+        .select('id, assignment_id')
+        .eq('teacher_id', actor.teacherId ?? ''),
+      client.from('students').select('id, usn, name, department_id, section_id'),
+      client.from('attendance_records').select('session_id, student_id, status, minutes_in_class'),
+      client.from('subjects').select('id, code, name'),
+      client.from('sections').select('id, name'),
+      client.from('departments').select('id, code'),
+      client.from('system_settings').select('min_attendance_pct').eq('id', 1).single(),
+    ]);
+
+  assertNoError(asgsRes.error, 'Failed to load teaching assignments.');
+  assertNoError(sesRes.error, 'Failed to load sessions.');
+  assertNoError(stusRes.error, 'Failed to load students.');
+  assertNoError(recsRes.error, 'Failed to load attendance records.');
+
+  const minPct = setRes.data?.min_attendance_pct ?? 75;
+  const subMap = new Map((subsRes.data ?? []).map((s) => [s.id, s]));
+  const secMap = new Map((secsRes.data ?? []).map((s) => [s.id, s.name]));
+  const deptMap = new Map((deptsRes.data ?? []).map((d) => [d.id, d.code]));
+  const students = stusRes.data ?? [];
+  const sessions = sesRes.data ?? [];
+  const records = recsRes.data ?? [];
 
   const rows: StudentAttendanceRow[] = [];
-  for (const asg of myAssignments) {
-    const secStudents = db.students.filter((s) => s.sectionId === asg.sectionId);
+  for (const asg of asgsRes.data ?? []) {
+    const secStudents = students.filter((s) => s.section_id === asg.section_id);
     const asgSessionIds = new Set(
-      [...mySessionMap.values()].filter((s) => s.assignmentId === asg.id).map((s) => s.id),
+      sessions.filter((s) => s.assignment_id === asg.id).map((s) => s.id),
     );
-    const sub = subMap.get(asg.subjectId);
-    const sec = secMap.get(asg.sectionId);
+    const sub = subMap.get(asg.subject_id);
+    const secName = secMap.get(asg.section_id) ?? '-';
 
     for (const stu of secStudents) {
-      const stuRecs = db.records.filter(
-        (r) => r.studentId === stu.id && asgSessionIds.has(r.sessionId),
+      const stuRecs = records.filter(
+        (r) => r.student_id === stu.id && asgSessionIds.has(r.session_id),
       );
       if (stuRecs.length === 0) continue;
       const present = stuRecs.filter((r) => r.status === 'present').length;
       const pct = Math.round((present / stuRecs.length) * 1000) / 10;
-      if (pct < db.settings.minAttendancePct) {
+      if (pct < minPct) {
         const avgMinutes = Math.round(
-          stuRecs.reduce((sum, r) => sum + r.minutesInClass, 0) / stuRecs.length,
+          stuRecs.reduce((sum, r) => sum + r.minutes_in_class, 0) / stuRecs.length,
         );
         rows.push({
           studentId: stu.id,
           usn: stu.usn,
           name: stu.name,
-          departmentCode: deptMap.get(stu.departmentId)?.code ?? '-',
-          sectionName: sec?.name ?? '-',
+          departmentCode: deptMap.get(stu.department_id) ?? '-',
+          sectionName: secName,
           subjectCode: sub?.code ?? '-',
           subjectName: sub?.name ?? '-',
           presentSessions: present,
@@ -324,7 +392,7 @@ export async function getTeacherLowAttendance(actor: User): Promise<{
   }
 
   rows.sort((a, b) => a.attendancePct - b.attendancePct);
-  return { minAttendancePct: db.settings.minAttendancePct, rows };
+  return { minAttendancePct: minPct, rows };
 }
 
 export interface StudentSubjectSummary {
@@ -375,58 +443,83 @@ export interface StudentOverviewData {
 
 export async function getStudentOverview(actor: User): Promise<StudentOverviewData> {
   requireCapability(actor, 'view_own_attendance');
-  const db = await readDb();
-  const stu = db.students.find((s) => s.id === actor.studentId);
+  const client = requireSupabase();
+
+  const { data: stu, error: stuErr } = await client
+    .from('students')
+    .select(
+      'id, usn, name, email, department_id, section_id, semester, face_registered, face_samples_count',
+    )
+    .eq('id', actor.studentId ?? '')
+    .single();
+  assertNoError(stuErr, 'Student profile not found.');
   if (!stu) throw new Error('Student profile not found.');
 
-  const dept = db.departments.find((d) => d.id === stu.departmentId);
-  const sec = stu.sectionId ? db.sections.find((s) => s.id === stu.sectionId) : undefined;
-  const subMap = new Map(db.subjects.map((s) => [s.id, s]));
-  const tchMap = new Map(db.teachers.map((t) => [t.id, t]));
-  const sesMap = new Map(db.sessions.map((s) => [s.id, s]));
+  const [deptRes, secRes, subsRes, tchsRes, sesRes, recsRes, setRes] = await Promise.all([
+    client.from('departments').select('id, code, name').eq('id', stu.department_id).maybeSingle(),
+    stu.section_id
+      ? client.from('sections').select('id, name').eq('id', stu.section_id).maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+    client.from('subjects').select('id, code, name'),
+    client.from('teachers').select('id, name'),
+    client.from('sessions').select('id, subject_id, teacher_id, date, start_time'),
+    client
+      .from('attendance_records')
+      .select('id, session_id, status, minutes_in_class')
+      .eq('student_id', stu.id),
+    client
+      .from('system_settings')
+      .select('min_attendance_pct, min_present_minutes')
+      .eq('id', 1)
+      .single(),
+  ]);
 
-  const myRecords = db.records.filter((r) => r.studentId === stu.id);
+  assertNoError(recsRes.error, 'Failed to load attendance history.');
+  const minPct = setRes.data?.min_attendance_pct ?? 75;
+  const minMinutes = setRes.data?.min_present_minutes ?? 40;
+
+  const subMap = new Map((subsRes.data ?? []).map((s) => [s.id, s]));
+  const tchMap = new Map((tchsRes.data ?? []).map((t) => [t.id, t.name]));
+  const sesMap = new Map((sesRes.data ?? []).map((s) => [s.id, s]));
+
   const history: StudentHistoryItem[] = [];
   const bySubject = new Map<string, { attended: number; total: number; teacherId: string }>();
 
   let totalAttended = 0;
-  for (const r of myRecords) {
-    const ses = sesMap.get(r.sessionId);
+  for (const r of recsRes.data ?? []) {
+    const ses = sesMap.get(r.session_id);
     if (!ses) continue;
-    const sub = subMap.get(ses.subjectId);
-    const tch = tchMap.get(ses.teacherId);
+    const sub = subMap.get(ses.subject_id);
     if (r.status === 'present') totalAttended += 1;
 
-    const cur = bySubject.get(ses.subjectId) ?? { attended: 0, total: 0, teacherId: ses.teacherId };
+    const cur = bySubject.get(ses.subject_id) ?? { attended: 0, total: 0, teacherId: ses.teacher_id };
     cur.total += 1;
     if (r.status === 'present') cur.attended += 1;
-    bySubject.set(ses.subjectId, cur);
+    bySubject.set(ses.subject_id, cur);
 
     history.push({
       recordId: r.id,
       sessionId: ses.id,
       date: ses.date,
-      startTime: ses.startTime,
+      startTime: ses.start_time,
       subjectCode: sub?.code ?? '-',
       subjectName: sub?.name ?? '-',
-      teacherName: tch?.name ?? '-',
-      status: r.status,
-      minutesInClass: r.minutesInClass,
+      teacherName: tchMap.get(ses.teacher_id) ?? '-',
+      status: r.status as 'present' | 'absent' | 'unrecognised',
+      minutesInClass: r.minutes_in_class,
     });
   }
 
   history.sort((a, b) => `${b.date}T${b.startTime}`.localeCompare(`${a.date}T${a.startTime}`));
 
-  const minPct = db.settings.minAttendancePct;
   const subjects: StudentSubjectSummary[] = [...bySubject.entries()].map(([subjectId, stat]) => {
     const sub = subMap.get(subjectId);
-    const tch = tchMap.get(stat.teacherId);
     const percentage = stat.total > 0 ? Math.round((stat.attended / stat.total) * 1000) / 10 : 0;
     return {
       subjectId,
       subjectCode: sub?.code ?? '-',
       subjectName: sub?.name ?? '-',
-      teacherName: tch?.name ?? '-',
+      teacherName: tchMap.get(stat.teacherId) ?? '-',
       attended: stat.attended,
       total: stat.total,
       percentage,
@@ -443,15 +536,15 @@ export async function getStudentOverview(actor: User): Promise<StudentOverviewDa
       usn: stu.usn,
       name: stu.name,
       email: stu.email,
-      departmentCode: dept?.code ?? '-',
-      departmentName: dept?.name ?? '-',
-      sectionName: sec?.name ?? 'Unassigned',
+      departmentCode: deptRes.data?.code ?? '-',
+      departmentName: deptRes.data?.name ?? '-',
+      sectionName: secRes.data?.name ?? 'Unassigned',
       semester: stu.semester,
-      faceRegistered: stu.faceRegistered,
-      faceSamplesCount: stu.faceSamplesCount,
+      faceRegistered: stu.face_registered,
+      faceSamplesCount: stu.face_samples_count,
     },
     minAttendancePct: minPct,
-    minPresentMinutes: db.settings.minPresentMinutes,
+    minPresentMinutes: minMinutes,
     overallPct,
     totalAttended,
     totalClasses: history.length,
@@ -482,113 +575,111 @@ export async function listRollCallStudents(actor: User): Promise<{
   latestSessionLabel: string;
   items: RollCallStudentItem[];
 }> {
-  const db = await readDb();
-  const minPct = db.settings.minAttendancePct;
-  const deptMap = new Map(db.departments.map((d) => [d.id, d.code]));
-  const secMap = new Map(db.sections.map((s) => [s.id, s.name]));
-  const subMap = new Map(db.subjects.map((s) => [s.id, s.code]));
+  const client = requireSupabase();
+  const [deptsRes, secsRes, subsRes, stusRes, sesRes, recsRes, setRes] = await Promise.all([
+    client.from('departments').select('id, code'),
+    client.from('sections').select('id, name'),
+    client.from('subjects').select('id, code'),
+    client
+      .from('students')
+      .select('id, usn, name, department_id, section_id, face_registered')
+      .order('usn'),
+    client.from('sessions').select('id, subject_id, section_id, department_id, teacher_id, date, start_time'),
+    client.from('attendance_records').select('session_id, student_id, status, minutes_in_class'),
+    client.from('system_settings').select('min_attendance_pct').eq('id', 1).single(),
+  ]);
 
-  let scopedStudents = db.students;
-  let scopedSessions = db.sessions;
+  assertNoError(stusRes.error, 'Failed to load students.');
+  assertNoError(sesRes.error, 'Failed to load sessions.');
+  assertNoError(recsRes.error, 'Failed to load attendance records.');
 
-  if (actor.role === 'admin') {
-    scopedStudents = db.students.filter((s) => s.departmentId === actor.departmentId);
-    scopedSessions = db.sessions.filter((s) => s.departmentId === actor.departmentId);
-  } else if (actor.role === 'teacher') {
-    const myAsgs = db.assignments.filter((a) => a.teacherId === actor.teacherId);
-    const mySecIds = new Set(myAsgs.map((a) => a.sectionId));
-    scopedStudents = db.students.filter((s) => s.sectionId && mySecIds.has(s.sectionId));
-    scopedSessions = db.sessions.filter((s) => s.teacherId === actor.teacherId);
-  } else if (actor.role === 'student') {
-    scopedStudents = db.students.filter((s) => s.id === actor.studentId);
-    const stu = scopedStudents[0];
-    scopedSessions = stu?.sectionId
-      ? db.sessions.filter((s) => s.sectionId === stu.sectionId)
-      : [];
-  } else if (actor.role !== 'super_admin') {
-    throw new PermissionError();
-  }
+  const minPct = setRes.data?.min_attendance_pct ?? 75;
+  const deptMap = new Map((deptsRes.data ?? []).map((d) => [d.id, d.code]));
+  const secMap = new Map((secsRes.data ?? []).map((s) => [s.id, s.name]));
+  const subMap = new Map((subsRes.data ?? []).map((s) => [s.id, s.code]));
 
+  const scopedStudents = stusRes.data ?? [];
+  const scopedSessions = sesRes.data ?? [];
   const scopedSessionIds = new Set(scopedSessions.map((s) => s.id));
   const sessionMap = new Map(scopedSessions.map((s) => [s.id, s]));
 
-  // Find latest session date in scope so roll call reflects real latest session status
   const sortedSessions = [...scopedSessions].sort((a, b) =>
-    `${b.date}T${b.startTime}`.localeCompare(`${a.date}T${a.startTime}`),
+    `${b.date}T${b.start_time}`.localeCompare(`${a.date}T${a.start_time}`),
   );
   const latestGlobalSession = sortedSessions[0];
   const latestSessionLabel = latestGlobalSession
-    ? `${latestGlobalSession.date} · ${subMap.get(latestGlobalSession.subjectId) ?? ''} (${secMap.get(latestGlobalSession.sectionId) ?? ''})`.trim()
+    ? `${latestGlobalSession.date} · ${subMap.get(latestGlobalSession.subject_id) ?? ''} (${secMap.get(latestGlobalSession.section_id) ?? ''})`.trim()
     : 'No sessions recorded';
 
   const stuStats = new Map<string, { present: number; total: number }>();
   const latestRecordByStudent = new Map<
     string,
-    { sortKey: string; status: 'present' | 'absent' | 'unrecognised'; minutes: number; sessionLabel: string }
+    { sortKey: string; status: string; minutes: number }
   >();
 
-  for (const r of db.records) {
-    if (!scopedSessionIds.has(r.sessionId)) continue;
-    const ses = sessionMap.get(r.sessionId);
+  for (const r of recsRes.data ?? []) {
+    if (!scopedSessionIds.has(r.session_id)) continue;
+    const ses = sessionMap.get(r.session_id);
     if (!ses) continue;
 
-    const cur = stuStats.get(r.studentId) ?? { present: 0, total: 0 };
+    const cur = stuStats.get(r.student_id) ?? { present: 0, total: 0 };
     cur.total += 1;
     if (r.status === 'present') cur.present += 1;
-    stuStats.set(r.studentId, cur);
+    stuStats.set(r.student_id, cur);
 
-    const sortKey = `${ses.date}T${ses.startTime}`;
-    const existingLatest = latestRecordByStudent.get(r.studentId);
+    const sortKey = `${ses.date}T${ses.start_time}`;
+    const existingLatest = latestRecordByStudent.get(r.student_id);
     if (!existingLatest || sortKey > existingLatest.sortKey) {
-      latestRecordByStudent.set(r.studentId, {
+      latestRecordByStudent.set(r.student_id, {
         sortKey,
         status: r.status,
-        minutes: r.minutesInClass,
-        sessionLabel: `${ses.date} ${subMap.get(ses.subjectId) ?? ''}`.trim(),
+        minutes: r.minutes_in_class,
       });
     }
   }
 
-  const items: RollCallStudentItem[] = [...scopedStudents]
-    .sort((a, b) => a.usn.localeCompare(b.usn))
-    .map((s) => {
-      const stat = stuStats.get(s.id) ?? { present: 0, total: 0 };
-      const pct = stat.total > 0 ? Math.round((stat.present / stat.total) * 1000) / 10 : 0;
-      const status: 'present' | 'warning' | 'absent' =
-        pct < minPct ? 'absent' : pct < minPct + 8 ? 'warning' : 'present';
+  const items: RollCallStudentItem[] = scopedStudents.map((s) => {
+    const stat = stuStats.get(s.id) ?? { present: 0, total: 0 };
+    const pct = stat.total > 0 ? Math.round((stat.present / stat.total) * 1000) / 10 : 0;
+    const status: 'present' | 'warning' | 'absent' =
+      pct < minPct ? 'absent' : pct < minPct + 8 ? 'warning' : 'present';
 
-      const latest = latestRecordByStudent.get(s.id);
-      const latestStatus: 'present' | 'warning' | 'absent' = !latest
-        ? 'warning'
-        : latest.status === 'present'
-          ? 'present'
-          : latest.status === 'unrecognised'
-            ? 'warning'
-            : 'absent';
-      const latestStatusLabel = !latest
-        ? 'No record'
-        : latest.status === 'present'
-          ? 'Present'
-          : latest.status === 'unrecognised'
-            ? 'Late / unrecognised'
-            : 'Absent';
+    const latest = latestRecordByStudent.get(s.id);
+    const latestStatus: 'present' | 'warning' | 'absent' = !latest
+      ? 'warning'
+      : latest.status === 'present'
+        ? 'present'
+        : latest.status === 'unrecognised'
+          ? 'warning'
+          : 'absent';
+    const latestStatusLabel = !latest
+      ? 'No record'
+      : latest.status === 'present'
+        ? 'Present'
+        : latest.status === 'unrecognised'
+          ? 'Late / unrecognised'
+          : 'Absent';
 
-      return {
-        studentId: s.id,
-        usn: s.usn,
-        name: s.name,
-        departmentCode: deptMap.get(s.departmentId) ?? '-',
-        sectionName: s.sectionId ? secMap.get(s.sectionId) ?? '-' : 'Unassigned',
-        presentSessions: stat.present,
-        totalSessions: stat.total,
-        attendancePct: pct,
-        status,
-        latestStatus,
-        latestStatusLabel,
-        latestMinutes: latest?.minutes ?? 0,
-        faceRegistered: s.faceRegistered,
-      };
-    });
+    return {
+      studentId: s.id,
+      usn: s.usn,
+      name: s.name,
+      departmentCode: deptMap.get(s.department_id) ?? '-',
+      sectionName: s.section_id ? secMap.get(s.section_id) ?? '-' : 'Unassigned',
+      presentSessions: stat.present,
+      totalSessions: stat.total,
+      attendancePct: pct,
+      status,
+      latestStatus,
+      latestStatusLabel,
+      latestMinutes: latest?.minutes ?? 0,
+      faceRegistered: s.face_registered,
+    };
+  });
+
+  if (actor.role !== 'super_admin' && actor.role !== 'admin' && actor.role !== 'teacher' && actor.role !== 'student') {
+    throw new PermissionError();
+  }
 
   return { minAttendancePct: minPct, latestSessionLabel, items };
 }

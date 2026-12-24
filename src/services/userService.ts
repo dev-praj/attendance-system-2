@@ -3,15 +3,85 @@ import {
   PermissionError,
   requireCapability,
 } from '../auth/permissions';
-import type { Student, Teacher, User } from '../types/models';
-import { nextId, readDb, writeDb } from './storage';
+import { assertNoError, requireSupabase } from '../lib/supabase';
+import type { Role, Student, Teacher, User } from '../types/models';
+
+function mapUser(row: {
+  id: string;
+  role: string;
+  name: string;
+  email: string;
+  department_id: string | null;
+  teacher_id: string | null;
+  student_id: string | null;
+}): User {
+  return {
+    id: row.id,
+    role: row.role as Role,
+    name: row.name,
+    email: row.email,
+    departmentId: row.department_id ?? undefined,
+    teacherId: row.teacher_id ?? undefined,
+    studentId: row.student_id ?? undefined,
+  };
+}
+
+function mapTeacher(row: {
+  id: string;
+  employee_id: string;
+  name: string;
+  email: string;
+  department_id: string;
+  designation: string;
+}): Teacher {
+  return {
+    id: row.id,
+    employeeId: row.employee_id,
+    name: row.name,
+    email: row.email,
+    departmentId: row.department_id,
+    designation: row.designation,
+  };
+}
+
+function mapStudent(row: {
+  id: string;
+  usn: string;
+  name: string;
+  email: string;
+  department_id: string;
+  section_id: string | null;
+  semester: number;
+  face_registered: boolean;
+  face_samples_count: number;
+  face_registered_at: string | null;
+}): Student {
+  return {
+    id: row.id,
+    usn: row.usn,
+    name: row.name,
+    email: row.email,
+    departmentId: row.department_id,
+    sectionId: row.section_id,
+    semester: row.semester,
+    faceRegistered: row.face_registered,
+    faceSamplesCount: row.face_samples_count,
+    faceRegisteredAt: row.face_registered_at ?? undefined,
+  };
+}
 
 // --- Department Admins (Super Admin only) ---
 
 export async function listAdmins(actor: User): Promise<User[]> {
   requireCapability(actor, 'manage_admins');
-  const db = await readDb();
-  return db.users.filter((u) => u.role === 'admin');
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('users')
+    .select('id, role, name, email, department_id, teacher_id, student_id')
+    .eq('role', 'admin')
+    .order('name');
+  assertNoError(error, 'Failed to load department admins.');
+  return (data ?? []).map(mapUser);
 }
 
 export async function createAdmin(
@@ -24,51 +94,58 @@ export async function createAdmin(
   if (!name || !email || !input.departmentId) {
     throw new Error('Name, email, and department are required.');
   }
-  return writeDb((db) => {
-    if (!db.departments.some((d) => d.id === input.departmentId)) {
-      throw new Error('Selected department does not exist.');
-    }
-    if (db.users.some((u) => u.email.toLowerCase() === email)) {
-      throw new Error('Email is already registered.');
-    }
-    const admin: User = {
-      id: nextId('usr-admin'),
-      role: 'admin',
-      name,
-      email,
-      departmentId: input.departmentId,
-    };
-    db.users.push(admin);
-    return admin;
-  });
+
+  // Creating a Supabase Auth login for another user requires the service_role key
+  // inside a server-side Edge Function. Never embed service_role in the browser.
+  throw new Error(
+    `Creating login accounts for other users ("${email}") requires a server-side Supabase Edge Function or adding the user in Supabase Dashboard → Authentication → Users first.`,
+  );
 }
 
 export async function deleteAdmin(actor: User, userId: string): Promise<void> {
   requireCapability(actor, 'manage_admins');
-  return writeDb((db) => {
-    const target = db.users.find((u) => u.id === userId && u.role === 'admin');
-    if (!target) throw new Error('Department admin not found.');
-    db.users = db.users.filter((u) => u.id !== userId);
-  });
+  const client = requireSupabase();
+  const { error } = await client
+    .from('users')
+    .delete()
+    .eq('id', userId)
+    .eq('role', 'admin');
+  assertNoError(error, 'Failed to remove department admin.');
 }
 
 // --- Teachers ---
 
 export async function listTeachers(actor: User): Promise<Teacher[]> {
-  const db = await readDb();
-  if (actor.role === 'super_admin') return db.teachers;
-  if (actor.role === 'admin') {
-    return db.teachers.filter((t) => t.departmentId === actor.departmentId);
+  const client = requireSupabase();
+  let query = client
+    .from('teachers')
+    .select('id, employee_id, name, email, department_id, designation')
+    .order('employee_id');
+
+  if (actor.role === 'admin' && actor.departmentId) {
+    query = query.eq('department_id', actor.departmentId);
+  } else if (actor.role === 'teacher' && actor.teacherId) {
+    query = query.eq('id', actor.teacherId);
+  } else if (actor.role === 'student' && actor.departmentId) {
+    query = query.eq('department_id', actor.departmentId);
+  } else if (actor.role !== 'super_admin') {
+    throw new PermissionError();
   }
-  if (actor.role === 'teacher') {
-    return db.teachers.filter((t) => t.id === actor.teacherId);
-  }
-  throw new PermissionError();
+
+  const { data, error } = await query;
+  assertNoError(error, 'Failed to load teachers.');
+  return (data ?? []).map(mapTeacher);
 }
 
 export async function createTeacher(
   actor: User,
-  input: { employeeId: string; name: string; email: string; departmentId: string; designation: string },
+  input: {
+    employeeId: string;
+    name: string;
+    email: string;
+    departmentId: string;
+    designation: string;
+  },
 ): Promise<Teacher> {
   requireCapability(actor, 'manage_teachers');
   assertDepartmentScope(actor, input.departmentId);
@@ -81,72 +158,95 @@ export async function createTeacher(
     throw new Error('Employee ID, name, and email are required.');
   }
 
-  return writeDb((db) => {
-    if (db.teachers.some((t) => t.employeeId.toUpperCase() === employeeId)) {
-      throw new Error(`Employee ID "${employeeId}" already exists.`);
-    }
-    const teacher: Teacher = {
-      id: nextId('tch'),
-      employeeId,
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('teachers')
+    .insert({
+      employee_id: employeeId,
       name,
       email,
-      departmentId: input.departmentId,
+      department_id: input.departmentId,
       designation,
-    };
-    db.teachers.push(teacher);
-    db.users.push({
-      id: `usr-${teacher.id}`,
-      role: 'teacher',
-      name: teacher.name,
-      email: teacher.email,
-      departmentId: teacher.departmentId,
-      teacherId: teacher.id,
-    });
-    return teacher;
-  });
+    })
+    .select('id, employee_id, name, email, department_id, designation')
+    .single();
+
+  if (error?.code === '23505') {
+    throw new Error(`Teacher with employee ID "${employeeId}" or email "${email}" already exists.`);
+  }
+  assertNoError(error, 'Failed to add teacher.');
+  if (!data) throw new Error('Teacher was not returned by the database.');
+  return mapTeacher(data);
 }
 
 export async function deleteTeacher(actor: User, teacherId: string): Promise<void> {
   requireCapability(actor, 'manage_teachers');
-  return writeDb((db) => {
-    const teacher = db.teachers.find((t) => t.id === teacherId);
-    if (!teacher) throw new Error('Teacher not found.');
-    assertDepartmentScope(actor, teacher.departmentId);
+  const client = requireSupabase();
 
-    const hasAssignments = db.assignments.some((a) => a.teacherId === teacherId);
-    if (hasAssignments) {
-      throw new Error('Remove this teacher’s class assignments before deleting.');
-    }
-    db.teachers = db.teachers.filter((t) => t.id !== teacherId);
-    db.users = db.users.filter((u) => u.teacherId !== teacherId);
-  });
+  const { data: teacher, error: fetchErr } = await client
+    .from('teachers')
+    .select('id, department_id')
+    .eq('id', teacherId)
+    .single();
+  assertNoError(fetchErr, 'Teacher not found.');
+  if (!teacher) throw new Error('Teacher not found.');
+  assertDepartmentScope(actor, teacher.department_id);
+
+  const { count, error: assignErr } = await client
+    .from('teaching_assignments')
+    .select('id', { count: 'exact', head: true })
+    .eq('teacher_id', teacherId);
+  assertNoError(assignErr, 'Failed to check teaching assignments.');
+  if ((count ?? 0) > 0) {
+    throw new Error('Remove this teacher’s class assignments before deleting.');
+  }
+
+  const { error } = await client.from('teachers').delete().eq('id', teacherId);
+  assertNoError(error, 'Failed to remove teacher.');
 }
 
 // --- Students ---
 
 export async function listStudents(actor: User): Promise<Student[]> {
-  const db = await readDb();
-  if (actor.role === 'super_admin') return db.students;
-  if (actor.role === 'admin') {
-    return db.students.filter((s) => s.departmentId === actor.departmentId);
+  const client = requireSupabase();
+  let query = client
+    .from('students')
+    .select(
+      'id, usn, name, email, department_id, section_id, semester, face_registered, face_samples_count, face_registered_at',
+    )
+    .order('usn');
+
+  if (actor.role === 'admin' && actor.departmentId) {
+    query = query.eq('department_id', actor.departmentId);
+  } else if (actor.role === 'student' && actor.studentId) {
+    query = query.eq('id', actor.studentId);
+  } else if (actor.role !== 'super_admin' && actor.role !== 'teacher') {
+    throw new PermissionError();
   }
-  if (actor.role === 'teacher') {
-    const assignedSectionIds = new Set(
-      db.assignments.filter((a) => a.teacherId === actor.teacherId).map((a) => a.sectionId),
-    );
-    return db.students.filter((s) => s.sectionId && assignedSectionIds.has(s.sectionId));
-  }
-  if (actor.role === 'student') {
-    return db.students.filter((s) => s.id === actor.studentId);
-  }
-  throw new PermissionError();
+  // Note: for teachers, RLS policy "Read scoped students" enforces assigned sections.
+
+  const { data, error } = await query;
+  assertNoError(error, 'Failed to load students.');
+  return (data ?? []).map(mapStudent);
 }
 
 export async function getStudentById(actor: User, studentId: string): Promise<Student> {
-  const scoped = await listStudents(actor);
-  const found = scoped.find((s) => s.id === studentId);
-  if (!found) throw new PermissionError('Student not found or outside your scope.');
-  return found;
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('students')
+    .select(
+      'id, usn, name, email, department_id, section_id, semester, face_registered, face_samples_count, face_registered_at',
+    )
+    .eq('id', studentId)
+    .single();
+  assertNoError(error, 'Student not found or outside your scope.');
+  if (!data) throw new PermissionError('Student not found or outside your scope.');
+  const student = mapStudent(data);
+  if (actor.role === 'admin') assertDepartmentScope(actor, student.departmentId);
+  if (actor.role === 'student' && student.id !== actor.studentId) {
+    throw new PermissionError();
+  }
+  return student;
 }
 
 export async function createStudent(
@@ -170,41 +270,59 @@ export async function createStudent(
     throw new Error('USN, name, and email are required.');
   }
 
-  return writeDb((db) => {
-    if (db.students.some((s) => s.usn.toUpperCase() === usn)) {
-      throw new Error(`Student with USN "${usn}" already exists.`);
+  const client = requireSupabase();
+  if (input.sectionId) {
+    const { data: sec, error: secErr } = await client
+      .from('sections')
+      .select('id, department_id')
+      .eq('id', input.sectionId)
+      .single();
+    assertNoError(secErr, 'Selected section does not exist.');
+    if (!sec || sec.department_id !== input.departmentId) {
+      throw new Error('Selected section does not belong to the chosen department.');
     }
-    if (input.sectionId) {
-      const sec = db.sections.find((s) => s.id === input.sectionId);
-      if (!sec || sec.departmentId !== input.departmentId) {
-        throw new Error('Selected section does not belong to the chosen department.');
-      }
-    }
-    const student: Student = {
-      id: nextId('stu'),
+  }
+
+  const { data, error } = await client
+    .from('students')
+    .insert({
       usn,
       name,
       email,
-      departmentId: input.departmentId,
-      sectionId: input.sectionId,
+      department_id: input.departmentId,
+      section_id: input.sectionId,
       semester: input.semester || 5,
-      faceRegistered: false,
-      faceSamplesCount: 0,
-    };
-    db.students.push(student);
-    return student;
-  });
+      face_registered: false,
+      face_samples_count: 0,
+    })
+    .select(
+      'id, usn, name, email, department_id, section_id, semester, face_registered, face_samples_count, face_registered_at',
+    )
+    .single();
+
+  if (error?.code === '23505') {
+    throw new Error(`Student with USN "${usn}" or email "${email}" already exists.`);
+  }
+  assertNoError(error, 'Failed to create student.');
+  if (!data) throw new Error('Student was not returned by the database.');
+  return mapStudent(data);
 }
 
 export async function deleteStudent(actor: User, studentId: string): Promise<void> {
   requireCapability(actor, 'manage_students');
-  return writeDb((db) => {
-    const stu = db.students.find((s) => s.id === studentId);
-    if (!stu) throw new Error('Student not found.');
-    assertDepartmentScope(actor, stu.departmentId);
-    db.students = db.students.filter((s) => s.id !== studentId);
-    db.records = db.records.filter((r) => r.studentId !== studentId);
-  });
+  const client = requireSupabase();
+
+  const { data: stu, error: fetchErr } = await client
+    .from('students')
+    .select('id, department_id')
+    .eq('id', studentId)
+    .single();
+  assertNoError(fetchErr, 'Student not found.');
+  if (!stu) throw new Error('Student not found.');
+  assertDepartmentScope(actor, stu.department_id);
+
+  const { error } = await client.from('students').delete().eq('id', studentId);
+  assertNoError(error, 'Failed to delete student.');
 }
 
 export interface CsvImportRow {
@@ -224,18 +342,32 @@ export async function validateStudentCsv(
   csvText: string,
 ): Promise<CsvImportRow[]> {
   requireCapability(actor, 'manage_students');
-  const db = await readDb();
+  const client = requireSupabase();
+
+  const [deptsRes, secsRes, stusRes] = await Promise.all([
+    client.from('departments').select('id, code'),
+    client.from('sections').select('id, department_id, name'),
+    client.from('students').select('usn, email'),
+  ]);
+  assertNoError(deptsRes.error, 'Failed to load departments for validation.');
+  assertNoError(secsRes.error, 'Failed to load sections for validation.');
+  assertNoError(stusRes.error, 'Failed to load existing students for validation.');
+
+  const departments = deptsRes.data ?? [];
+  const sections = secsRes.data ?? [];
+  const seenUsns = new Set((stusRes.data ?? []).map((s) => s.usn.toUpperCase()));
+  const seenEmails = new Set((stusRes.data ?? []).map((s) => s.email.toLowerCase()));
+  const batchUsns = new Set<string>();
+  const batchEmails = new Set<string>();
+
   const lines = csvText
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
-
   if (lines.length === 0) return [];
 
   const firstLower = lines[0].toLowerCase();
   const startIdx = firstLower.includes('usn') && firstLower.includes('name') ? 1 : 0;
-  const seenUsns = new Set(db.students.map((s) => s.usn.toUpperCase()));
-  const batchUsns = new Set<string>();
   const rows: CsvImportRow[] = [];
 
   for (let i = startIdx; i < lines.length; i++) {
@@ -245,10 +377,10 @@ export async function validateStudentCsv(
     const email = (cols[2] ?? '').toLowerCase();
     const departmentCode = (cols[3] ?? '').toUpperCase();
     const sectionName = (cols[4] ?? '').toUpperCase();
-    const semester = Number(cols[5] ?? '5') || 5;
+    const semester = Math.min(8, Math.max(1, Number(cols[5] ?? '5') || 5));
 
     let error: string | undefined;
-    const dept = db.departments.find((d) => d.code.toUpperCase() === departmentCode);
+    const dept = departments.find((d) => d.code.toUpperCase() === departmentCode);
     if (!usn || !name || !email) {
       error = 'USN, Name, and Email are required';
     } else if (!dept) {
@@ -257,14 +389,19 @@ export async function validateStudentCsv(
       error = 'Department outside your admin scope';
     } else if (seenUsns.has(usn) || batchUsns.has(usn)) {
       error = `Duplicate USN "${usn}"`;
+    } else if (seenEmails.has(email) || batchEmails.has(email)) {
+      error = `Duplicate email "${email}"`;
     } else if (sectionName) {
-      const sec = db.sections.find(
-        (s) => s.departmentId === dept.id && s.name.toUpperCase() === sectionName,
+      const sec = sections.find(
+        (s) => s.department_id === dept.id && s.name.toUpperCase() === sectionName,
       );
       if (!sec) error = `Unknown section "${sectionName}" in ${departmentCode}`;
     }
 
-    if (!error) batchUsns.add(usn);
+    if (!error) {
+      batchUsns.add(usn);
+      batchEmails.add(email);
+    }
     rows.push({
       rowNumber: i + 1,
       usn,
@@ -288,37 +425,44 @@ export async function commitStudentCsvImport(
   const validRows = rows.filter((r) => r.valid);
   if (validRows.length === 0) return 0;
 
-  return writeDb((db) => {
-    let added = 0;
-    for (const r of validRows) {
-      const dept = db.departments.find((d) => d.code.toUpperCase() === r.departmentCode);
-      if (!dept) continue;
-      assertDepartmentScope(actor, dept.id);
-      if (db.students.some((s) => s.usn.toUpperCase() === r.usn)) continue;
-      const sec = r.sectionName
-        ? db.sections.find(
-            (s) => s.departmentId === dept.id && s.name.toUpperCase() === r.sectionName,
-          )
-        : undefined;
+  const client = requireSupabase();
+  const [deptsRes, secsRes] = await Promise.all([
+    client.from('departments').select('id, code'),
+    client.from('sections').select('id, department_id, name'),
+  ]);
+  assertNoError(deptsRes.error, 'Failed to load departments.');
+  assertNoError(secsRes.error, 'Failed to load sections.');
 
-      db.students.push({
-        id: nextId('stu'),
-        usn: r.usn,
-        name: r.name,
-        email: r.email,
-        departmentId: dept.id,
-        sectionId: sec?.id ?? null,
-        semester: r.semester,
-        faceRegistered: false,
-        faceSamplesCount: 0,
-      });
-      added += 1;
-    }
-    return added;
+  const departments = deptsRes.data ?? [];
+  const sections = secsRes.data ?? [];
+
+  const payload = validRows.map((r) => {
+    const dept = departments.find((d) => d.code.toUpperCase() === r.departmentCode);
+    if (!dept) throw new Error(`Department "${r.departmentCode}" not found.`);
+    assertDepartmentScope(actor, dept.id);
+    const sec = r.sectionName
+      ? sections.find(
+          (s) => s.department_id === dept.id && s.name.toUpperCase() === r.sectionName,
+        )
+      : undefined;
+    return {
+      usn: r.usn,
+      name: r.name,
+      email: r.email,
+      department_id: dept.id,
+      section_id: sec?.id ?? null,
+      semester: r.semester,
+      face_registered: false,
+      face_samples_count: 0,
+    };
   });
+
+  const { data, error } = await client.from('students').insert(payload).select('id');
+  assertNoError(error, 'Failed to import students.');
+  return data?.length ?? 0;
 }
 
-// --- Face Registration (mock status only, no images stored) ---
+// --- Face Registration (status metadata only, no images stored) ---
 
 export async function registerStudentFace(
   actor: User,
@@ -333,26 +477,62 @@ export async function registerStudentFace(
   if (samplesCount < 5) {
     throw new Error('Capture all 5 face samples before saving.');
   }
-  return writeDb((db) => {
-    const stu = db.students.find((s) => s.id === studentId);
-    if (!stu) throw new Error('Student not found.');
-    assertDepartmentScope(actor, stu.departmentId);
-    stu.faceRegistered = true;
-    stu.faceSamplesCount = samplesCount;
-    stu.faceRegisteredAt = new Date().toISOString();
-    return { ...stu };
-  });
+
+  const client = requireSupabase();
+  const { data: existing, error: fetchErr } = await client
+    .from('students')
+    .select('id, department_id')
+    .eq('id', studentId)
+    .single();
+  assertNoError(fetchErr, 'Student not found.');
+  if (!existing) throw new Error('Student not found.');
+  assertDepartmentScope(actor, existing.department_id);
+
+  const { data, error } = await client
+    .from('students')
+    .update({
+      face_registered: true,
+      face_samples_count: samplesCount,
+      face_registered_at: new Date().toISOString(),
+    })
+    .eq('id', studentId)
+    .select(
+      'id, usn, name, email, department_id, section_id, semester, face_registered, face_samples_count, face_registered_at',
+    )
+    .single();
+
+  assertNoError(error, 'Failed to save face registration status.');
+  if (!data) throw new Error('Face registration was not saved by the database.');
+  return mapStudent(data);
 }
 
 export async function clearStudentFace(actor: User, studentId: string): Promise<Student> {
   requireCapability(actor, 'register_face');
-  return writeDb((db) => {
-    const stu = db.students.find((s) => s.id === studentId);
-    if (!stu) throw new Error('Student not found.');
-    assertDepartmentScope(actor, stu.departmentId);
-    stu.faceRegistered = false;
-    stu.faceSamplesCount = 0;
-    stu.faceRegisteredAt = undefined;
-    return { ...stu };
-  });
+  const client = requireSupabase();
+
+  const { data: existing, error: fetchErr } = await client
+    .from('students')
+    .select('id, department_id')
+    .eq('id', studentId)
+    .single();
+  assertNoError(fetchErr, 'Student not found.');
+  if (!existing) throw new Error('Student not found.');
+  assertDepartmentScope(actor, existing.department_id);
+
+  const { data, error } = await client
+    .from('students')
+    .update({
+      face_registered: false,
+      face_samples_count: 0,
+      face_registered_at: null,
+    })
+    .eq('id', studentId)
+    .select(
+      'id, usn, name, email, department_id, section_id, semester, face_registered, face_samples_count, face_registered_at',
+    )
+    .single();
+
+  assertNoError(error, 'Failed to reset face registration status.');
+  if (!data) throw new Error('Face registration reset was not saved by the database.');
+  return mapStudent(data);
 }

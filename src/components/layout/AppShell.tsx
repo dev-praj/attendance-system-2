@@ -20,7 +20,6 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
-  RotateCcw,
   Settings,
   ShieldCheck,
   Sun,
@@ -33,8 +32,6 @@ import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../auth/AuthContext';
 import { ROLE_LABEL } from '../../auth/permissions';
 import type { Role } from '../../types/models';
-import { ConfirmDialog } from '../common/ConfirmDialog';
-import { useToast } from '../common/Toast';
 
 interface NavItem {
   to: string;
@@ -162,16 +159,13 @@ function BrandMark() {
 }
 
 export function AppShell() {
-  const { user, theme, toggleTheme, signOut, resetLocalData } = useAuth();
-  const { pushToast } = useToast();
+  const { user, theme, toggleTheme, signOut } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
   const [collapsed, setCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
-  const [confirmReset, setConfirmReset] = useState(false);
-  const [resetting, setResetting] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -208,17 +202,6 @@ export function AppShell() {
     setProfileOpen(false);
     await signOut();
     navigate('/login');
-  };
-
-  const handleReset = async () => {
-    setResetting(true);
-    try {
-      await resetLocalData();
-      setConfirmReset(false);
-      pushToast('Local data cleared.', 'info');
-    } finally {
-      setResetting(false);
-    }
   };
 
   const renderGroups = (isCollapsed: boolean, onNavigate?: () => void, idPrefix = 'desk') => (
@@ -464,19 +447,6 @@ export function AppShell() {
                         <LogOut className="h-4 w-4 text-ink-muted" aria-hidden="true" />
                         Sign out
                       </button>
-
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setProfileOpen(false);
-                          setConfirmReset(true);
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-control px-3 py-2 text-left text-sm text-absent-ink transition-colors hover:bg-absent-soft"
-                      >
-                        <RotateCcw className="h-4 w-4" aria-hidden="true" />
-                        Clear local data
-                      </button>
                     </div>
                   </motion.div>
                 ) : null}
@@ -521,17 +491,6 @@ export function AppShell() {
           );
         })}
       </nav>
-
-      <ConfirmDialog
-        open={confirmReset}
-        title="Clear local data?"
-        message="This clears all locally stored records in this browser and leaves an empty workspace."
-        confirmLabel="Clear data"
-        destructive
-        busy={resetting}
-        onConfirm={handleReset}
-        onCancel={() => setConfirmReset(false)}
-      />
     </div>
   );
 }

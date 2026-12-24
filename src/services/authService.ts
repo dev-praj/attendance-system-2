@@ -1,6 +1,5 @@
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { isSupabaseConfigured, requireSupabase, supabase } from '../lib/supabase';
 import type { Role, User } from '../types/models';
-import { loadDatabaseSync } from './storage';
 
 const VALID_ROLES: readonly Role[] = ['super_admin', 'admin', 'teacher', 'student'];
 
@@ -31,8 +30,8 @@ function mapSupabaseUser(row: SupabaseUserRow): User {
 }
 
 /**
- * Resolves the role registered for an email address WITHOUT exposing other users.
- * Returns null if the email is not registered.
+ * Resolves the role registered for an email address via Supabase RPC.
+ * Never falls back to localStorage.
  */
 export async function lookupRoleByEmail(email: string): Promise<Role | null> {
   const normalized = email.trim().toLowerCase();
@@ -40,20 +39,14 @@ export async function lookupRoleByEmail(email: string): Promise<Role | null> {
     throw new Error('Please enter a valid email address.');
   }
 
-  if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase.rpc('lookup_email_role', {
-      p_email: normalized,
-    });
-    if (error) {
-      throw new Error(error.message || 'Unable to verify email right now.');
-    }
-    return isRole(data) ? data : null;
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('lookup_email_role', {
+    p_email: normalized,
+  });
+  if (error) {
+    throw new Error(error.message || 'Unable to verify email right now.');
   }
-
-  // Fallback when Supabase credentials are not yet configured in env
-  const db = loadDatabaseSync();
-  const match = db.users.find((u) => u.email.trim().toLowerCase() === normalized);
-  return match?.role ?? null;
+  return isRole(data) ? data : null;
 }
 
 export async function signInWithEmailPassword(
@@ -65,13 +58,9 @@ export async function signInWithEmailPassword(
   if (!normalized) throw new Error('Email address is required.');
   if (!password) throw new Error('Password is required.');
 
-  if (!isSupabaseConfigured || !supabase) {
-    throw new Error(
-      'Supabase is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Vercel (or .env.local).',
-    );
-  }
+  const client = requireSupabase();
 
-  const { data, error } = await supabase.auth.signInWithPassword({
+  const { data, error } = await client.auth.signInWithPassword({
     email: normalized,
     password,
   });
@@ -80,19 +69,19 @@ export async function signInWithEmailPassword(
     throw new Error(error?.message || 'Invalid email or password.');
   }
 
-  const { data: profile, error: profileError } = await supabase
+  const { data: profile, error: profileError } = await client
     .from('users')
     .select('id, role, name, email, department_id, teacher_id, student_id')
     .eq('id', data.user.id)
     .single();
 
   if (profileError || !profile) {
-    await supabase.auth.signOut();
+    await client.auth.signOut();
     throw new Error('Account profile not found. Please contact the system administrator.');
   }
 
   if (profile.role !== expectedRole) {
-    await supabase.auth.signOut();
+    await client.auth.signOut();
     throw new Error('This account does not match this sign-in portal.');
   }
 
@@ -105,18 +94,21 @@ export async function getCurrentAuthenticatedUser(): Promise<User | null> {
   const { data, error } = await supabase.auth.getSession();
   if (error || !data.session?.user) return null;
 
-  const { data: profile } = await supabase
+  const { data: profile, error: profileError } = await supabase
     .from('users')
     .select('id, role, name, email, department_id, teacher_id, student_id')
     .eq('id', data.session.user.id)
     .single();
 
-  if (!profile) return null;
+  if (profileError || !profile) return null;
   return mapSupabaseUser(profile as SupabaseUserRow);
 }
 
 export async function logoutUser(): Promise<void> {
   if (isSupabaseConfigured && supabase) {
-    await supabase.auth.signOut();
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      throw new Error(error.message || 'Failed to sign out.');
+    }
   }
 }

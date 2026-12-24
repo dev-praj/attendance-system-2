@@ -5,7 +5,6 @@ import {
   logoutUser,
   signInWithEmailPassword,
 } from '../services/authService';
-import { resetDemoData } from '../services/storage';
 import type { Role, User } from '../types/models';
 
 type Theme = 'light' | 'dark';
@@ -18,7 +17,6 @@ interface AuthContextValue {
   toggleTheme: () => void;
   signIn: (email: string, password: string, expectedRole: Role) => Promise<User>;
   signOut: () => Promise<void>;
-  resetLocalData: () => Promise<void>;
   dataVersion: number;
 }
 
@@ -28,7 +26,7 @@ const THEME_KEY = 'campus_attend_theme_v1';
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(isSupabaseConfigured);
-  const [dataVersion, setDataVersion] = useState(0);
+  const [dataVersion] = useState(0);
   const [theme, setTheme] = useState<Theme>(() => {
     const saved = localStorage.getItem(THEME_KEY);
     if (saved === 'dark' || saved === 'light') return saved;
@@ -87,11 +85,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
   }, []);
 
-  const resetLocalData = useCallback(async () => {
-    await resetDemoData();
-    setDataVersion((v) => v + 1);
-  }, []);
-
   return (
     <AuthContext.Provider
       value={{
@@ -102,7 +95,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         toggleTheme,
         signIn,
         signOut,
-        resetLocalData,
         dataVersion,
       }}
     >
